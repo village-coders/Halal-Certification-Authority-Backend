@@ -6,6 +6,31 @@ const sendTrackingUpdateEmail = require('../Services/Nodemailer/trackingUpdateEm
 const { getGridFSBucket } = require('../Config/connectToDb');
 const { Readable } = require('stream');
 
+const REQUIRED_SIGNATURES = 2;
+
+const syncFinalizedLogsheet = async (logsheet) => {
+    if (!logsheet || logsheet.isFinalized) return false;
+    if ((logsheet.signatures?.length || 0) < REQUIRED_SIGNATURES) return false;
+
+    logsheet.isFinalized = true;
+    logsheet.status = 'Approved';
+    await logsheet.save();
+
+    const appId = logsheet.applicationId?._id || logsheet.applicationId;
+    if (appId) {
+        const application = await applicationModel.findById(appId);
+        if (application) {
+            if (!application.processData) application.processData = {};
+            if (!application.processData.shariaBoardApprovedAt) {
+                application.processData.shariaBoardApprovedAt = new Date();
+                application.markModified('processData');
+                await application.save();
+            }
+        }
+    }
+    return true;
+};
+
 // Create Logsheet (Step 8 Initiator)
 const createLogsheet = async (req, res) => {
     const { applicationId, companyName, companyEmail, auditReport, existingAuditReport, existingAdditionalDocuments } = req.body;
@@ -180,6 +205,9 @@ const getLogsheets = async (req, res) => {
             .populate('applicationId')
             .populate('signatures.user', 'fullName email signatureImage')
             .sort({ createdAt: -1 });
+
+        await Promise.all(logsheets.map(ls => syncFinalizedLogsheet(ls)));
+
         res.json(logsheets);
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -193,6 +221,9 @@ const getLogsheet = async (req, res) => {
             .populate('applicationId')
             .populate('signatures.user', 'fullName email signatureImage');
         if (!logsheet) return res.status(404).json({ message: 'Logsheet not found' });
+
+        await syncFinalizedLogsheet(logsheet);
+
         res.json(logsheet);
     } catch (error) {
         res.status(500).json({ message: error.message });
@@ -208,7 +239,8 @@ const signLogsheet = async (req, res) => {
         const logsheet = await logsheetModel.findById(logsheetId);
         if (!logsheet) return res.status(404).json({ message: 'Logsheet not found' });
 
-        if (logsheet.isFinalized) {
+        if (logsheet.isFinalized || (logsheet.signatures?.length || 0) >= REQUIRED_SIGNATURES) {
+            await syncFinalizedLogsheet(logsheet);
             return res.status(400).json({ message: 'Logsheet is already finalized' });
         }
 
@@ -232,28 +264,8 @@ const signLogsheet = async (req, res) => {
             signatureImage: user.signatureImage
         });
 
-        // Check if all Sharia Board members have signed
-        const shariaMembers = await userModel.find({
-            privileges: { $in: ["Shari'a Board"] },
-            isActive: true
-        });
-
-        const signedUsersCount = logsheet.signatures.length;
-        const totalShariaMembersCount = shariaMembers.length;
-
-        if (signedUsersCount >= totalShariaMembersCount) {
-            logsheet.isFinalized = true;
-            logsheet.status = 'Approved';
-
-            const application = await applicationModel.findById(logsheet.applicationId);
-            if (application) {
-                if (!application.processData) application.processData = {};
-                application.processData.shariaBoardApprovedAt = new Date();
-                await application.save();
-            }
-        }
-
         await logsheet.save();
+        await syncFinalizedLogsheet(logsheet);
 
         res.json({ status: 'success', logsheet });
     } catch (error) {
