@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 const sendNcCorrectionReminderEmail = async (email, companyName) => {
@@ -7,7 +8,7 @@ const sendNcCorrectionReminderEmail = async (email, companyName) => {
         console.log("📤 Sending NC correction reminder to:", email);
 
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
-        const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/audits`;
+        const clientPortalUrl = `${getClientPortalUrl()}/audits`;
 
         const data = await transporter.sendMail({
             from: `HDI <${process.env.EMAIL_USER}>`,

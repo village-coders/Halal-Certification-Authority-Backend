@@ -32,6 +32,7 @@ const path = require('path');
 const fs = require('fs');
 const PDFDocument = require('pdfkit');
 const getCompanyMemberEmails = require('../Utils/getCompanyMemberEmails');
+const { buildFileUrl } = require('../Utils/urlHelper');
 
 const getCompanyRecipients = async (registrationNo, fallbackUser) => {
     if (!registrationNo) return fallbackUser?.email ? [fallbackUser.email] : [];
@@ -547,6 +548,7 @@ const createApplication = async (req, res) => {
         // Notify ALL company members by email (parent + sub-users)
         if (company && company.email) {
             const getCompanyMemberEmails = require('../Utils/getCompanyMemberEmails');
+const { buildFileUrl } = require('../Utils/urlHelper');
             getCompanyMemberEmails(company.registrationNo).then(memberEmails => {
                 const recipients = memberEmails.length > 0 ? memberEmails : [company.email];
                 applicationSubmittedEmail(
@@ -1506,7 +1508,7 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
                         await sendNotification('NC Report Uploaded', `A Non-Conformity report has been uploaded for your application (${application.applicationNumber}). Next Step: Please log in to download the report and take the necessary corrective actions immediately.`, true, 'upload_nc_correction', { auditId: auditId });
 
                         if (company4) {
-                            const ncReportUrl = filePath ? `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}${filePath}` : null;
+                            const ncReportUrl = buildFileUrl(filePath, req);
                             const recipients4 = await getCompanyRecipients(application.companyId, company4);
                             if (recipients4.length > 0) {
                                 ncFlaggedEmail(
@@ -1638,7 +1640,7 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
 
                     const companyReport = await userModel.findOne({ registrationNo: application.companyId });
                     if (companyReport) {
-                        const reportUrl = filePath ? `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}${filePath}` : null;
+                        const reportUrl = buildFileUrl(filePath, req);
                         const recipientsReport = await getCompanyRecipients(application.companyId, companyReport);
                         if (recipientsReport.length > 0) {
                             finalAuditReportUploadedEmail(

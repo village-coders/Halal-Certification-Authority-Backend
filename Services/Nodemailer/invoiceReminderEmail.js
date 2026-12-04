@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -15,7 +16,7 @@ const sendInvoiceReminderEmail = async (recipient, clientName, applicationId, in
     const recipients = Array.isArray(recipient) ? recipient.join(", ") : recipient;
     console.log("📤 Sending invoice payment reminder email to:", recipients);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/invoices`;
+    const clientPortalUrl = `${getClientPortalUrl()}/invoices`;
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const data = await transporter.sendMail({

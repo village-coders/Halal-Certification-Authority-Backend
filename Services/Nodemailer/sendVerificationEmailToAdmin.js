@@ -1,12 +1,13 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getAdminPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 const sendVerificationEmailToAdmin = async (email, adminFirstName, token) => {
   try {
     console.log("📤 Sending admin verification email to:", email);
 
-    const verificationLink = `${process.env.ADMIN_DOMAIN}/verify/${token}`;
+    const verificationLink = `${getAdminPortalUrl()}/verify/${token}`;
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const data = await transporter.sendMail({

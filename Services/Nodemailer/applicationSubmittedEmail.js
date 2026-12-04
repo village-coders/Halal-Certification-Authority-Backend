@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { buildClientTrackUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,7 +15,7 @@ const applicationSubmittedEmail = async (email, companyName, applicationNumber, 
   try {
     console.log(`📤 Sending application submitted email to client:`, email);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/track-application/${applicationNumber}`;
+    const clientPortalUrl = buildClientTrackUrl(applicationNumber);
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
     const isRenewal = category === "Renewal Application";
     const isAdOn = category === "Ad-On Application" || category === "Ad-On";

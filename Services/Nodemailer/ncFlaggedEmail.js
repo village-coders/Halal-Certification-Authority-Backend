@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl, buildFileUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,17 +15,18 @@ const ncFlaggedEmail = async (email, clientName, applicationId, ncReportUrl = nu
   try {
     console.log("📤 Sending NC Flagged email to:", email);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/track-application/${applicationId}`;
+    const clientPortalUrl = `${getClientPortalUrl()}/audits`;
+    const resolvedNcReportUrl = buildFileUrl(ncReportUrl);
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const attachments = [];
     let fileAttachmentText = "";
 
-    if (ncReportUrl) {
+    if (resolvedNcReportUrl) {
       fileAttachmentText = `
         <p style="margin-top: 16px;">
           Kindly find attached a format of CAPA report / NC Report: 
-          <a href="${ncReportUrl}" style="color: #00853b; font-weight: bold; text-decoration: underline;">Download Report</a>
+          <a href="${resolvedNcReportUrl}" target="_blank" rel="noopener noreferrer" style="color: #00853b; font-weight: bold; text-decoration: underline;">Download Report</a>
         </p>
       `;
     }
@@ -52,7 +54,7 @@ const ncFlaggedEmail = async (email, clientName, applicationId, ncReportUrl = nu
               We are writing to provide you with an update on your Halal Certification application <strong>${applicationId}</strong>.
             </p>
 
-            <div style="background-color: #fffbebfb; border-left: 4px solid #d97706; padding: 16px; margin: 24px 0; border-radius: 4px;">
+            <div style="background-color: #fffbeb; border-left: 4px solid #d97706; padding: 16px; margin: 24px 0; border-radius: 4px;">
               <p style="margin: 0; font-weight: bold; color: #92400e; font-size: 17px;">Non-Conformity (NC) Report Available</p>
               <p style="margin: 6px 0 0 0; color: #b45309;">
                 A Non-Conformity (NC) Report has been uploaded following your audit. To proceed with your certification, you are required to submit a Corrective Action Plan (CAPA) addressing the identified non-conformities.

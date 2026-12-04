@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,7 +15,7 @@ const proofOfPaymentRejectedEmail = async (email, clientName, invoiceNumber, rea
   try {
     console.log("📤 Sending proof of payment rejected email to:", email);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/invoices`;
+    const clientPortalUrl = `${getClientPortalUrl()}/invoices`;
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const data = await transporter.sendMail({

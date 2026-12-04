@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,7 +15,7 @@ const certificateExpiryEmail = async (email, name, certificateNumber, expiryDate
     try {
         console.log("📤 Sending certificate expiring soon email to:", email);
 
-        const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/applications`;
+        const clientPortalUrl = `${getClientPortalUrl()}/applications`;
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
         const data = await transporter.sendMail({

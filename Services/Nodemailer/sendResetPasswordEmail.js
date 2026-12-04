@@ -1,9 +1,10 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl, getAdminPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 const sendResetPasswordEmail = async (email, name, token, isAdmin = false) => {
-    const baseUrl = isAdmin ? process.env.ADMIN_DOMAIN : process.env.client_domain;
+    const baseUrl = isAdmin ? getAdminPortalUrl() : getClientPortalUrl();
     const resetUrl = `${baseUrl}/reset-password/${token}`;
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 

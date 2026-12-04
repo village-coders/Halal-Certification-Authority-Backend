@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,7 +15,7 @@ const ncRejectedEmail = async (email, clientName, applicationId, rejectReason = 
   try {
     console.log("📤 Sending NC Rejected email to:", email);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/track-application/${applicationId}`;
+    const clientPortalUrl = `${getClientPortalUrl()}/audits`;
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const data = await transporter.sendMail({

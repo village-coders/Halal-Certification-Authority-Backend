@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -16,7 +17,7 @@ const sendRenewalReminderEmail = async (recipientEmail, companyName, certificate
         console.log("📤 Sending certificate renewal reminder email to:", recipientEmail);
 
         const formattedExpiryDate = new Date(expiryDate).toLocaleDateString('en-GB', { day: '2-digit', month: 'long', year: 'numeric' });
-        const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/applications`;
+        const clientPortalUrl = `${getClientPortalUrl()}/applications`;
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
         const data = await transporter.sendMail({

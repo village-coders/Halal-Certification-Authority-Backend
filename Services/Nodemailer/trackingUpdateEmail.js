@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { buildClientTrackUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -15,7 +16,7 @@ const sendTrackingUpdateEmail = async (email, companyName, applicationNumber, st
         console.log(`📤 Sending tracking update email (${stepName}) to:`, email);
 
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
-        const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/track-application/${applicationNumber}`;
+        const clientPortalUrl = buildClientTrackUrl(applicationNumber);
 
         const data = await transporter.sendMail({
             from: `HDI <${process.env.EMAIL_USER}>`,

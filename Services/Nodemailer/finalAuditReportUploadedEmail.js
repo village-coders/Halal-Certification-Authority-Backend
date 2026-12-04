@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl, buildFileUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,15 +15,16 @@ const finalAuditReportUploadedEmail = async (email, clientName, applicationId, a
   try {
     console.log("📤 Sending Final Audit Report Uploaded email to:", email);
 
-    const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/track-application/${applicationId}`;
+    const clientPortalUrl = `${getClientPortalUrl()}/audits`;
+    const resolvedReportUrl = buildFileUrl(auditReportUrl);
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     let reportAttachmentText = "";
-    if (auditReportUrl) {
+    if (resolvedReportUrl) {
       reportAttachmentText = `
         <p style="margin-top: 16px;">
           You can download a copy of the Final Audit Report here: 
-          <a href="${auditReportUrl}" style="color: #00853b; font-weight: bold; text-decoration: underline;">Download Final Audit Report</a>
+          <a href="${resolvedReportUrl}" target="_blank" rel="noopener noreferrer" style="color: #00853b; font-weight: bold; text-decoration: underline;">Download Final Audit Report</a>
         </p>
       `;
     }

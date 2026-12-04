@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getAdminPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -16,9 +17,10 @@ const invoiceRejectedEmail = async (adminEmails, companyName, invoiceNumber, rea
         console.log("📤 Sending invoice rejected notification to admins:", adminEmails);
 
         const targetAppId = applicationId?._id || applicationId;
+        const adminBaseUrl = getAdminPortalUrl();
         const adminPortalUrl = targetAppId
-            ? `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/applications/${targetAppId}/process`
-            : `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/invoices`;
+            ? `${adminBaseUrl}/applications/${targetAppId}/process`
+            : `${adminBaseUrl}/invoices`;
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
         const displayName = companyName ? `${companyName} (${invoiceNumber})` : invoiceNumber;

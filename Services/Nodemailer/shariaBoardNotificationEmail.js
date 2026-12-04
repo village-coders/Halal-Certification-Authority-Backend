@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getAdminPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 /**
@@ -14,7 +15,7 @@ const sendShariaBoardNotificationEmail = async (email, memberName, companyName, 
         console.log(`📤 Sending Shari'a Board notification email to:`, email);
 
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
-        const adminPortalUrl = `${process.env.ADMIN_DOMAIN || 'https://admin.halalcertificationauthority.org'}/sharia-board`;
+        const adminPortalUrl = `${getAdminPortalUrl()}/sharia-board`;
 
         const data = await transporter.sendMail({
             from: `HDI <${process.env.EMAIL_USER}>`,

@@ -1,11 +1,13 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 const sendVerificationEmail = async (email, userFirstName, token) => {
   try {
     console.log("📤 Sending verification email to:", email);
 
+    const clientBaseUrl = getClientPortalUrl();
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
     const data = await transporter.sendMail({
@@ -34,7 +36,7 @@ const sendVerificationEmail = async (email, userFirstName, token) => {
             </p>
 
             <div style="text-align: center; margin: 32px 0;">
-              <a href="${process.env.client_domain}/verify/${token}"
+              <a href="${clientBaseUrl}/verify/${token}"
                 style="display:inline-block;padding:14px 28px;background:#00853b;color:#fff;text-decoration:none;border-radius:6px;font-weight:bold;font-size:16px;">
                 Verify My Email
               </a>
@@ -42,8 +44,8 @@ const sendVerificationEmail = async (email, userFirstName, token) => {
 
             <p style="font-size: 14px; color: #666; margin-top: 24px;">
               If the button above does not work, you can copy and paste the following link into your browser:<br/><br/>
-              <a href="${process.env.client_domain}/verify/${token}" style="color: #00853b; word-break: break-all;">
-                ${process.env.client_domain}/verify/${token}
+              <a href="${clientBaseUrl}/verify/${token}" style="color: #00853b; word-break: break-all;">
+                ${clientBaseUrl}/verify/${token}
               </a>
             </p>
 

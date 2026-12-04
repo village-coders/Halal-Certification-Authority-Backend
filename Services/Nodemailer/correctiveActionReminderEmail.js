@@ -1,5 +1,6 @@
 const transporter = require("./transporter");
 const dotenv = require("dotenv");
+const { getClientPortalUrl } = require("../../Utils/urlHelper");
 dotenv.config();
 
 const sendCorrectiveActionReminderEmail = async (email, companyName, pendingIssues) => {
@@ -7,7 +8,7 @@ const sendCorrectiveActionReminderEmail = async (email, companyName, pendingIssu
         console.log("📤 Sending corrective action reminder to:", email);
 
         const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
-        const clientPortalUrl = `${process.env.CLIENT_DOMAIN || 'http://localhost:5173'}/audits`;
+        const clientPortalUrl = `${getClientPortalUrl()}/audits`;
         const issuesList = pendingIssues.map(p => `<li style="margin-bottom: 6px;">${p.issue}</li>`).join("");
 
         const data = await transporter.sendMail({

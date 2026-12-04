@@ -7,6 +7,7 @@ const sendAuditReportUploadedEmail = require('../Services/Nodemailer/auditReport
 const sendCorrectiveActionReminderEmail = require('../Services/Nodemailer/correctiveActionReminderEmail');
 const sendNcCorrectionReminderEmail = require('../Services/Nodemailer/ncCorrectionReminderEmail');
 const { Readable } = require('stream');
+const { getAdminPortalUrl } = require('../Utils/urlHelper');
 
 // Schedule an audit (Admin only)
 const scheduleAudit = async (req, res) => {
@@ -182,9 +183,10 @@ const respondToAudit = async (req, res) => {
                 }
 
                 const targetAppId = audit.applicationId?._id || audit.applicationId;
+                const adminBaseUrl = getAdminPortalUrl();
                 const adminPortalUrl = targetAppId
-                    ? `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/applications/${targetAppId}/process`
-                    : `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/audits`;
+                    ? `${adminBaseUrl}/applications/${targetAppId}/process`
+                    : `${adminBaseUrl}/audits`;
                 const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
                 let actionDescription = status === 'Accepted'
@@ -551,9 +553,10 @@ const uploadNcCorrection = async (req, res) => {
                 }
                 companyName = companyName || 'Client';
                 const targetAppId = audit.applicationId?._id || audit.applicationId;
+                const adminBaseUrl = getAdminPortalUrl();
                 const adminPortalUrl = targetAppId
-                    ? `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/applications/${targetAppId}/process`
-                    : `${process.env.ADMIN_DOMAIN || 'http://localhost:5174'}/audits`;
+                    ? `${adminBaseUrl}/applications/${targetAppId}/process`
+                    : `${adminBaseUrl}/audits`;
                 const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
 
                 const transporter = require("../Services/Nodemailer/transporter");
