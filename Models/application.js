@@ -33,6 +33,7 @@ const applicationSchema = new mongoose.Schema({
   //   ref: "product",
   //   required: true
   // },
+  productList: { type: [String], default: [] },
   mancapDocument: { type: String, default: '' },
   nafdacDocument: { type: String, default: '' },
   cacDocument: { type: String, default: '' },

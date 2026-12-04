@@ -376,12 +376,23 @@ const createApplication = async (req, res) => {
             foodSafetyPrograms = foodSafetyPrograms.split(',').filter(p => p.trim() !== '');
         }
 
-        // Process productList if it's a string (comma-separated product names from form)
+        // Process productList (supports JSON array string, array, or comma-separated string)
         let productList = req.body.productList;
         if (typeof productList === 'string') {
-            productList = productList.split(',').filter(p => p.trim() !== '');
+            const trimmedList = productList.trim();
+            if (trimmedList.startsWith('[')) {
+                try {
+                    productList = JSON.parse(trimmedList);
+                } catch {
+                    productList = trimmedList.split(',');
+                }
+            } else {
+                productList = trimmedList.split(',');
+            }
         }
-        productList = Array.isArray(productList) ? productList : [];
+        productList = Array.isArray(productList)
+            ? productList.map(p => String(p).trim()).filter(Boolean)
+            : [];
 
         // Process geographicMarkets if it's a string
         let geographicMarkets = req.body.geographicMarkets;
@@ -417,6 +428,7 @@ const createApplication = async (req, res) => {
             company: company._id,
             requestedDate: req.body.requestedDate || new Date(),
             foodSafetyPrograms,
+            productList,
             geographicMarkets,
             manufacturingFacility,
             additionalFacilities,
@@ -560,12 +572,51 @@ const { buildFileUrl } = require('../Utils/urlHelper');
             }).catch(err => console.error('Failed to get company member emails:', err));
         }
 
+        // Helper to scope renewal product cleanup strictly to the renewed application/branch (preserving Ad-On & other applications' products)
+        const cleanupRenewedProducts = async () => {
+            if (applicationData.renewedApplicationId) {
+                await productModel.deleteMany({ applicationId: applicationData.renewedApplicationId });
+                return;
+            }
+            if (applicationData.renewedCertificateId) {
+                const renewedCert = await certificateModel.findById(applicationData.renewedCertificateId).select('applicationId branchId');
+                if (renewedCert?.applicationId) {
+                    await productModel.deleteMany({ applicationId: renewedCert.applicationId });
+                    return;
+                }
+                if (renewedCert?.branchId) {
+                    const nonAdOnAppIds = await applicationModel.find({
+                        companyId: company.registrationNo,
+                        branchId: renewedCert.branchId,
+                        _id: { $ne: savedApplication._id },
+                        type: { $ne: 'Ad-On' },
+                        category: { $nin: ['Ad-On Application', 'Ad-On'] }
+                    }).distinct('_id');
+                    if (nonAdOnAppIds.length > 0) {
+                        await productModel.deleteMany({ applicationId: { $in: nonAdOnAppIds } });
+                    }
+                    return;
+                }
+            }
+            if (savedApplication.branchId) {
+                const nonAdOnAppIds = await applicationModel.find({
+                    companyId: company.registrationNo,
+                    branchId: savedApplication.branchId,
+                    _id: { $ne: savedApplication._id },
+                    type: { $ne: 'Ad-On' },
+                    category: { $nin: ['Ad-On Application', 'Ad-On'] }
+                }).distinct('_id');
+                if (nonAdOnAppIds.length > 0) {
+                    await productModel.deleteMany({ applicationId: { $in: nonAdOnAppIds } });
+                }
+            }
+        };
+
         // Create Product documents for each product listed
         if (productList && productList.length > 0) {
             try {
-                // For renewal applications: delete old products first so only the new list remains
                 if (category === 'Renewal Application') {
-                    await productModel.deleteMany({ companyId: company.registrationNo });
+                    await cleanupRenewedProducts();
                 }
 
                 const productDocs = productList
@@ -578,14 +629,15 @@ const { buildFileUrl } = require('../Utils/urlHelper');
                         createdBy: company._id,
                         status: 'requested'
                     }));
-                await productModel.insertMany(productDocs);
+                if (productDocs.length > 0) {
+                    await productModel.insertMany(productDocs);
+                }
             } catch (err) {
                 console.error('Failed to create products for application', err);
             }
         } else if (category === 'Renewal Application') {
-            // Even if the client submits no product list, clear old products
             try {
-                await productModel.deleteMany({ companyId: company.registrationNo });
+                await cleanupRenewedProducts();
             } catch (err) {
                 console.error('Failed to delete old products on renewal', err);
             }
