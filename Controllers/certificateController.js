@@ -23,7 +23,7 @@ const checkAndStatusSync = async () => {
         // Fetch all active renewal applications
         const activeRenewals = await applicationModel.find({
             category: "Renewal Application",
-            status: { $nin: ["Issued", "Rejected", "Expired"] }
+            status: { $nin: ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"] }
         }).select('_id renewedCertificateId renewedApplicationId companyId branchId');
 
         const renewedCertIdSet = new Set();
@@ -186,10 +186,36 @@ const generateCertificate = async (req, res, next) => {
     const products = await productModel.find({ applicationId: application._id })
     console.log(products)
 
+    // Preserve Ad-On lineage when generating certificate for an Ad-On renewal
+    let resolvedCertificateType = application.category;
+    if (application.category === 'Renewal Application') {
+      let isAdOnRenewal = application.description?.toLowerCase().includes('ad-on') || false;
+      if (!isAdOnRenewal && application.renewedCertificateId) {
+        const prevCert = await certificateModel.findById(application.renewedCertificateId).select('certificateType remarks applicationId');
+        if (prevCert?.certificateType?.toLowerCase().includes('ad-on') || prevCert?.remarks?.toLowerCase().includes('ad-on')) {
+          isAdOnRenewal = true;
+        } else if (prevCert?.applicationId) {
+          const prevApp = await applicationModel.findById(prevCert.applicationId).select('type category');
+          if (prevApp?.type === 'Ad-On' || prevApp?.category?.toLowerCase().includes('ad-on')) {
+            isAdOnRenewal = true;
+          }
+        }
+      }
+      if (!isAdOnRenewal && application.renewedApplicationId) {
+        const prevApp = await applicationModel.findById(application.renewedApplicationId).select('type category description');
+        if (prevApp?.type === 'Ad-On' || prevApp?.category?.toLowerCase().includes('ad-on') || prevApp?.description?.toLowerCase().includes('ad-on')) {
+          isAdOnRenewal = true;
+        }
+      }
+      if (isAdOnRenewal) {
+        resolvedCertificateType = 'Ad-On Renewal';
+      }
+    }
+
     // Create certificate
     const certificate = new certificateModel({
       certificateNumber,
-      certificateType: application.category,
+      certificateType: resolvedCertificateType,
       standard: 'ISO 22000:2018',
       status: 'Active',
       product: [...products],

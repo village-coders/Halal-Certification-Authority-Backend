@@ -237,23 +237,23 @@ const createApplication = async (req, res) => {
 
         // Check application eligibility & duplicate in-progress applications
         if (category === 'Ad-On Application' || category === 'Ad-On') {
-            // 1. Verify that this branch has an already certified application or active certificate
+            // 1. Verify that this branch has at least one existing (non-rejected) application (ongoing or certified) or certificate
             const branchAppIds = await applicationModel.find({ branchId: branchId }).distinct('_id');
-            const hasCertifiedApp = await applicationModel.findOne({
+            const hasExistingApp = await applicationModel.findOne({
                 branchId: branchId,
-                status: { $in: ["Issued", "Certified", "Approved", "issued", "certified", "approved"] }
+                status: { $ne: "Rejected" }
             });
             const hasCertificate = await certificateModel.findOne({
                 $or: [
                     { branchId: branchId },
                     { applicationId: { $in: branchAppIds } }
                 ],
-                status: { $in: ["Active", "Expiring Soon", "Expired"] }
+                status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
             });
 
-            if (!hasCertifiedApp && !hasCertificate) {
+            if (!hasExistingApp && !hasCertificate) {
                 return res.status(400).json({
-                    message: `This site (${branch.branchName}) does not have an initial certified application. Only sites with an already certified application can apply for an Ad-On application.`
+                    message: `This site (${branch.branchName}) does not have an existing application yet. Please submit an Initial Certification application for this site first.`
                 });
             }
 
@@ -261,7 +261,7 @@ const createApplication = async (req, res) => {
             const existingAdOn = await applicationModel.findOne({
                 companyId: company.registrationNo,
                 branchId: branchId,
-                category: "Ad-On Application",
+                category: { $in: ["Ad-On Application", "Ad-On"] },
                 status: { $nin: ["Issued", "Rejected", "Expired"] }
             });
 
@@ -272,13 +272,14 @@ const createApplication = async (req, res) => {
             }
         } else if (category === 'Renewal Application') {
             const { renewedCertificateId, renewedApplicationId } = req.body;
+            const inactiveRenewalStatuses = ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"];
 
             if (renewedCertificateId) {
                 const existingRenewal = await applicationModel.findOne({
                     companyId: company.registrationNo,
                     renewedCertificateId: renewedCertificateId,
                     category: "Renewal Application",
-                    status: { $nin: ["Issued", "Rejected", "Expired"] }
+                    status: { $nin: inactiveRenewalStatuses }
                 });
 
                 if (existingRenewal) {
@@ -291,7 +292,7 @@ const createApplication = async (req, res) => {
                     companyId: company.registrationNo,
                     renewedApplicationId: renewedApplicationId,
                     category: "Renewal Application",
-                    status: { $nin: ["Issued", "Rejected", "Expired"] }
+                    status: { $nin: inactiveRenewalStatuses }
                 });
 
                 if (existingRenewal) {
@@ -303,13 +304,13 @@ const createApplication = async (req, res) => {
                 const totalBranchCerts = await certificateModel.countDocuments({
                     companyId: company.registrationNo,
                     branchId: branchId,
-                    status: { $in: ["Active", "Expiring Soon", "Expired"] }
+                    status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
                 });
                 const activeRenewals = await applicationModel.countDocuments({
                     companyId: company.registrationNo,
                     branchId: branchId,
                     category: "Renewal Application",
-                    status: { $nin: ["Issued", "Rejected", "Expired"] }
+                    status: { $nin: inactiveRenewalStatuses }
                 });
 
                 if (totalBranchCerts > 0 && activeRenewals >= totalBranchCerts) {
@@ -643,21 +644,6 @@ const { buildFileUrl } = require('../Utils/urlHelper');
             }
         }
 
-        if (category === 'Renewal Application') {
-            try {
-                await certificateModel.updateMany(
-                    {
-                        companyId: company.registrationNo,
-                        branchId: branchId,
-                        status: { $in: ['Expired', 'Expiring Soon'] }
-                    },
-                    { $set: { status: 'Inactive' } }
-                );
-            } catch (err) {
-                console.error('Failed to update old certificates to inactive', err);
-            }
-        }
-
         res.status(201).json(savedApplication);
     } catch (error) {
         res.status(400).json({ message: error.message });
@@ -747,13 +733,13 @@ const deleteApplication = async (req, res) => {
     }
 };
 
-// Get applications for renewal (only Accepted or Certified)
+// Get applications for renewal (eligible completed/active/expired Initial & Ad-On applications)
 const getRenewalApplications = async (req, res) => {
     const company = req.user
 
     try {
         let build = {
-            status: { $in: ['Accepted', 'Certified'] }
+            status: { $in: ['Accepted', 'Certified', 'Issued', 'Active', 'Expiring Soon', 'Expired'] }
         };
 
         // If not admin, only show their own applications
@@ -762,9 +748,10 @@ const getRenewalApplications = async (req, res) => {
         }
 
         const applications = await applicationModel.find(build)
-            .select('applicationNumber category product createdAt hasAppliedBefore previousHalalAgency hasBeenSupervisedBefore supervisingHalalAgency foodSafetyPrograms')
+            .select('applicationNumber category type status branchId product productList description createdAt hasAppliedBefore previousHalalAgency hasBeenSupervisedBefore supervisingHalalAgency foodSafetyPrograms')
             .sort({ createdAt: -1 })
-            .populate('company', 'companyName registrationNo email phone address');
+            .populate('company', 'companyName registrationNo email phone address')
+            .populate('branchId');
 
         res.json(applications);
     } catch (error) {
@@ -961,19 +948,29 @@ const renewApplication = async (req, res) => {
             });
         }
 
-        // Check if an active application for this company already exists
+        // Check if an active renewal application for this specific source application already exists
         const existingRenewal = await applicationModel.findOne({
             companyId: sourceApplication.companyId,
+            renewedApplicationId: sourceApplication._id,
             category: "Renewal Application",
-            status: { $nin: ["Issued", "Rejected", "Expired"] }
+            status: { $nin: ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"] }
         });
 
         if (existingRenewal) {
             return res.status(400).json({
                 status: "error",
-                message: `An active renewal application for '${sourceApplication.category}' already exists. Please complete or cancel the existing one before starting a new renewal.`
+                message: `An active renewal application for '${sourceApplication.applicationNumber || sourceApplication.category}' already exists. Please complete or cancel the existing one before starting a new renewal.`
             });
         }
+
+        const sourceCert = await certificateModel.findOne({
+            applicationId: sourceApplication._id,
+            status: { $ne: 'Inactive' }
+        }).sort({ createdAt: -1 });
+
+        const isAdOnSource = sourceApplication.type === 'Ad-On' ||
+            sourceApplication.category?.toLowerCase().includes('ad-on') ||
+            sourceCert?.certificateType?.toLowerCase().includes('ad-on');
 
         // Clone the application data
         const applicationObj = sourceApplication.toObject();
@@ -996,6 +993,13 @@ const renewApplication = async (req, res) => {
             category: "Renewal Application",
             status: "Submitted",
             type: "Renewal",
+            renewedApplicationId: sourceApplication._id,
+            renewedCertificateId: sourceCert?._id || undefined,
+            description: isAdOnSource
+                ? (applicationObj.description?.toLowerCase().includes('ad-on')
+                    ? applicationObj.description
+                    : `Ad-On Renewal for ${sourceApplication.applicationNumber}`)
+                : applicationObj.description,
             requestedDate: new Date(),
             processStep: 1,
             processData: {}
@@ -1003,6 +1007,10 @@ const renewApplication = async (req, res) => {
 
         const newApplication = new applicationModel(renewalApplicationData);
         await newApplication.save();
+
+        if (sourceCert) {
+            await certificateModel.findByIdAndUpdate(sourceCert._id, { status: 'Renewal' });
+        }
 
         res.status(201).json({
             status: "success",
@@ -1825,9 +1833,35 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
 
                 const products = await productModel.find({ applicationId: id });
 
+                // Preserve Ad-On lineage when issuing a certificate for an Ad-On renewal
+                let resolvedCertificateType = application.category;
+                if (application.category === 'Renewal Application') {
+                    let isAdOnRenewal = application.description?.toLowerCase().includes('ad-on') || false;
+                    if (!isAdOnRenewal && application.renewedCertificateId) {
+                        const prevCert = await certificateModel.findById(application.renewedCertificateId).select('certificateType remarks applicationId');
+                        if (prevCert?.certificateType?.toLowerCase().includes('ad-on') || prevCert?.remarks?.toLowerCase().includes('ad-on')) {
+                            isAdOnRenewal = true;
+                        } else if (prevCert?.applicationId) {
+                            const prevApp = await applicationModel.findById(prevCert.applicationId).select('type category description');
+                            if (prevApp?.type === 'Ad-On' || prevApp?.category?.toLowerCase().includes('ad-on')) {
+                                isAdOnRenewal = true;
+                            }
+                        }
+                    }
+                    if (!isAdOnRenewal && application.renewedApplicationId) {
+                        const prevApp = await applicationModel.findById(application.renewedApplicationId).select('type category description');
+                        if (prevApp?.type === 'Ad-On' || prevApp?.category?.toLowerCase().includes('ad-on') || prevApp?.description?.toLowerCase().includes('ad-on')) {
+                            isAdOnRenewal = true;
+                        }
+                    }
+                    if (isAdOnRenewal) {
+                        resolvedCertificateType = 'Ad-On Renewal';
+                    }
+                }
+
                 if (isUpdate) {
                     certificate.certificateNumber = finalCertNumber;
-                    if (application.category) certificate.certificateType = application.category;
+                    if (resolvedCertificateType) certificate.certificateType = resolvedCertificateType;
                     if (expiryDate) certificate.expiryDate = new Date(expiryDate);
                     certificate.product = products.map(p => p.name);
                     certificate.applicationId = id;
@@ -1842,7 +1876,7 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
                 } else {
                     certificate = new certificateModel({
                         certificateNumber: finalCertNumber,
-                        certificateType: application.category,
+                        certificateType: resolvedCertificateType,
                         standard: 'ISO 22000:2018', // Default standard
                         status: 'Active',
                         product: products.map(p => p.name),
