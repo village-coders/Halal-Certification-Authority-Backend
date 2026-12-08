@@ -39,6 +39,14 @@ const createLogsheet = async (req, res) => {
         const application = await applicationModel.findById(applicationId);
         if (!application) return res.status(404).json({ message: 'Application not found' });
 
+        // Prevent initiating Shari'a Logsheet if an NC Report was raised and is not yet closed with CAPA
+        const hasNcReportRaised = Boolean(application.processData?.audit?.ncReport || application.processData?.audit?.ncReportFile);
+        if (hasNcReportRaised && !application.processData?.audit?.ncClosedAt) {
+            return res.status(400).json({
+                message: "Cannot initiate Shari'a logsheet: the Non-Conformity (NC) report is still open. Client CAPA / NC correction must be submitted and NC closed first."
+            });
+        }
+
 
         let auditReportUrl = existingAuditReport || auditReport || null; // Pre-filled or string fallback
         let labResultUrl = null;

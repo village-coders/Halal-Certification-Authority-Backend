@@ -1638,16 +1638,28 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
                             }
                         }
                     } else {
-                        if (auditId) {
-                            const auditDoc = await auditModel.findById(auditId);
-                            if (auditDoc) {
-                                auditDoc.corrections.forEach(c => {
-                                    c.status = 'Resolved';
-                                    c.resolvedAt = new Date();
-                                });
-                                auditDoc.status = 'Accepted';
-                                await auditDoc.save();
-                            }
+                        const normalizeFiles = (val) => Array.isArray(val) ? val.filter(Boolean) : (val ? [val] : []);
+                        let auditDoc = auditId ? await auditModel.findById(auditId) : null;
+                        if (!auditDoc) {
+                            auditDoc = await auditModel.findOne({ applicationId: id, status: { $ne: 'Completed' } });
+                        }
+
+                        const docCorrections = normalizeFiles(auditDoc?.ncCorrectionFile);
+                        const appCorrections = normalizeFiles(application.processData?.audit?.ncCorrectionFile);
+
+                        if (docCorrections.length === 0 && appCorrections.length === 0) {
+                            return res.status(400).json({
+                                message: 'Cannot close NC: no CAPA / NC correction document has been uploaded by the client yet.'
+                            });
+                        }
+
+                        if (auditDoc) {
+                            auditDoc.corrections.forEach(c => {
+                                c.status = 'Resolved';
+                                c.resolvedAt = new Date();
+                            });
+                            auditDoc.status = 'Accepted';
+                            await auditDoc.save();
                         }
                         application.status = 'NC Closed';
                         application.processData.audit.ncClosedAt = new Date();
@@ -1671,6 +1683,19 @@ const updateProcessStep = [processUpload.fields([{ name: 'file', maxCount: 10 },
                     // Sub-step 6: Audit Report uploaded — ONLY by admin
                     if (req.user.role !== 'admin' && req.user.role !== 'super admin') {
                         return res.status(403).json({ message: 'Unauthorized. Only administrators can upload audit reports.' });
+                    }
+                    const existingAuditId = application.processData?.audit?.auditId;
+                    const existingAuditDoc = existingAuditId
+                        ? await auditModel.findById(existingAuditId)
+                        : await auditModel.findOne({ applicationId: id, status: { $ne: 'Completed' } });
+                    const hasOpenNc = Boolean(
+                        (application.processData?.audit?.ncReport || application.processData?.audit?.ncReportFile || existingAuditDoc?.ncReport || existingAuditDoc?.status === 'NC Flagged') &&
+                        !application.processData?.audit?.ncClosedAt
+                    );
+                    if (hasOpenNc) {
+                        return res.status(400).json({
+                            message: 'Cannot complete the audit phase while Non-Conformity (NC) is still open. The client must upload a CAPA / NC correction and the NC must be closed first.'
+                        });
                     }
                     if (filePath) {
                         const auditId = application.processData?.audit?.auditId;

@@ -429,6 +429,14 @@ const completeAudit = async (req, res) => {
             return res.status(400).json({ message: 'All corrections must be resolved before completing audit' });
         }
 
+        // If an NC report was raised, require CAPA / NC correction before completing audit
+        const hasUploadedNcCorrection = Array.isArray(audit.ncCorrectionFile)
+            ? audit.ncCorrectionFile.filter(Boolean).length > 0
+            : Boolean(audit.ncCorrectionFile);
+        if (audit.ncReport && !hasUploadedNcCorrection) {
+            return res.status(400).json({ message: 'Cannot complete audit: client has not uploaded a CAPA / NC correction document yet.' });
+        }
+
         audit.status = 'Completed';
         audit.completedAt = new Date();
 
@@ -448,8 +456,15 @@ const getAudits = async (req, res) => {
     try {
         let filter = {};
         if (req.user.role !== 'admin' && req.user.role !== 'super admin') {
-            // Use companyOwnerId so sub-users see the parent company's audits
-            filter.userId = req.companyOwnerId || req.user.id;
+            const ownerId = req.companyOwnerId || req.user.id;
+            if (req.user.registrationNo) {
+                const companyAppIds = await applicationModel.find({ companyId: req.user.registrationNo }).distinct('_id');
+                filter = companyAppIds.length > 0
+                    ? { $or: [{ userId: ownerId }, { applicationId: { $in: companyAppIds } }] }
+                    : { userId: ownerId };
+            } else {
+                filter.userId = ownerId;
+            }
         }
 
         const audits = await auditModel.find(filter)
@@ -498,7 +513,7 @@ const uploadNcCorrection = async (req, res) => {
                 metadata: {
                     auditId: id,
                     applicationId: audit.applicationId,
-                    companyName: audit.userId.companyName
+                    companyName: audit.userId?.companyName || audit.userId?.fullName || ''
                 }
             });
 
@@ -625,9 +640,14 @@ const remindNcCorrection = async (req, res) => {
         const audit = await auditModel.findById(id).populate('userId');
         if (!audit) return res.status(404).json({ message: 'Audit not found' });
 
+        // Prevent sending NC reminders after the NC is already closed or no longer flagged
+        if (audit.status !== 'NC Flagged' && audit.status !== 'Correction Needed') {
+            return res.status(400).json({ message: 'NC correction reminder cannot be sent because this NC is already closed or not currently flagged.' });
+        }
+
         // Check if client has already uploaded (array check)
         const hasUploaded = Array.isArray(audit.ncCorrectionFile)
-            ? audit.ncCorrectionFile.length > 0
+            ? audit.ncCorrectionFile.filter(Boolean).length > 0
             : !!audit.ncCorrectionFile;
         if (hasUploaded) {
             return res.status(400).json({ message: 'Client has already uploaded a correction' });
@@ -636,23 +656,28 @@ const remindNcCorrection = async (req, res) => {
         audit.ncReminderSentAt = new Date();
         await audit.save();
 
+        let resolvedRegNo = audit.userId?.registrationNo;
+        let resolvedCompanyName = audit.userId?.companyName || audit.userId?.fullName;
         if (audit.applicationId) {
             const application = await applicationModel.findById(audit.applicationId);
-            if (application && application.processData && application.processData.audit) {
-                application.processData.audit.ncReminderSentAt = audit.ncReminderSentAt;
-                application.markModified('processData');
-                await application.save();
+            if (application) {
+                if (!resolvedRegNo) resolvedRegNo = application.companyId;
+                if (application.processData && application.processData.audit) {
+                    application.processData.audit.ncReminderSentAt = audit.ncReminderSentAt;
+                    application.markModified('processData');
+                    await application.save();
+                }
             }
         }
 
         // Send dedicated NC correction reminder email to all company members
         const getCompanyMemberEmails = require('../Utils/getCompanyMemberEmails');
-        const memberEmails = await getCompanyMemberEmails(audit.userId?.registrationNo);
+        const memberEmails = resolvedRegNo ? await getCompanyMemberEmails(resolvedRegNo) : [];
         const recipientEmails = memberEmails.length > 0 ? memberEmails : (audit.userId?.email ? [audit.userId.email] : []);
         if (recipientEmails.length > 0) {
             await sendNcCorrectionReminderEmail(
                 recipientEmails,
-                audit.userId.companyName || audit.userId.fullName || 'Valued Client'
+                resolvedCompanyName || 'Valued Client'
             );
         }
 
