@@ -24,6 +24,9 @@ const applicationSuccessfulEmail = require('../Services/Nodemailer/applicationSu
 const certificateIssuedEmail = require('../Services/Nodemailer/certificateIssuedEmail');
 const invoiceIssuedEmail = require('../Services/Nodemailer/invoiceIssuedEmail');
 const paymentReceivedEmail = require('../Services/Nodemailer/paymentReceivedEmail');
+const sendEditRequestEmail = require('../Services/Nodemailer/editRequestEmail');
+const sendEditRequestResponseEmail = require('../Services/Nodemailer/editRequestResponseEmail');
+const sendApplicationEditedByAdminEmail = require('../Services/Nodemailer/applicationEditedByAdminEmail');
 
 const { getGridFSBucket } = require('../Config/connectToDb');
 const { Readable } = require('stream');
@@ -658,58 +661,476 @@ const updateApplication = async (req, res) => {
             return res.status(404).json({ message: 'Application not found' });
         }
 
-        // Ownership check
-        if (req.user.role !== "admin" && req.user.role !== "super admin" && application.companyId !== req.user.registrationNo) {
+        const isAdmin = req.user.role === 'admin' || req.user.role === 'super admin';
+
+        // Ownership check for non-admin callers
+        if (!isAdmin && application.companyId !== req.user.registrationNo) {
             return res.status(403).json({ message: 'Access denied. You do not own this application.' });
+        }
+
+        // Strict admin edit gate: requires client approval before modifying submitted details
+        if (isAdmin && application.editRequest?.status !== 'approved') {
+            return res.status(403).json({
+                message: 'Client approval is required before editing this application. Please submit an edit request first.'
+            });
         }
 
         const updateData = { ...req.body };
 
-        // Process arrays if they're strings
-        if (typeof updateData.foodSafetyPrograms === 'string') {
-            updateData.foodSafetyPrograms = updateData.foodSafetyPrograms.split(',').filter(p => p.trim() !== '');
+        // Parse array fields cleanly whether JSON-encoded, array, or comma-separated
+        const parseArrayField = (val) => {
+            if (Array.isArray(val)) return val.map(v => String(v).trim()).filter(Boolean);
+            if (typeof val === 'string') {
+                const trimmed = val.trim();
+                if (!trimmed) return [];
+                if (trimmed.startsWith('[')) {
+                    try {
+                        const parsed = JSON.parse(trimmed);
+                        if (Array.isArray(parsed)) return parsed.map(v => String(v).trim()).filter(Boolean);
+                    } catch { /* fallback to comma split */ }
+                }
+                return trimmed.split(',').map(v => v.trim()).filter(Boolean);
+            }
+            return [];
+        };
+
+        if (updateData.foodSafetyPrograms !== undefined) {
+            application.foodSafetyPrograms = parseArrayField(updateData.foodSafetyPrograms);
         }
 
-        if (typeof updateData.geographicMarkets === 'string') {
-            updateData.geographicMarkets = updateData.geographicMarkets.split(',').filter(m => m.trim() !== '');
+        if (updateData.geographicMarkets !== undefined) {
+            application.geographicMarkets = parseArrayField(updateData.geographicMarkets);
         }
 
-        // Parse JSON fields if they're strings safely
+        // Parse JSON fields safely if sent as strings (e.g., via multipart/form-data)
+        const parsedJsonFields = {};
         ['manufacturingFacility', 'additionalFacilities', 'packagingPlant', 'authorizedBy', 'primaryContact'].forEach(field => {
-            if (updateData[field] && typeof updateData[field] === 'string') {
-                try {
-                    updateData[field] = JSON.parse(updateData[field]);
-                } catch (e) {
-                    // If parsing fails, we could return 400 or ignore. Let's return 400 for better feedback.
-                    throw new Error(`Invalid JSON format in field: ${field}`);
+            if (updateData[field] !== undefined) {
+                if (typeof updateData[field] === 'string') {
+                    const trimmed = updateData[field].trim();
+                    if (!trimmed) return;
+                    try {
+                        parsedJsonFields[field] = JSON.parse(trimmed);
+                    } catch {
+                        throw new Error(`Invalid JSON format in field: ${field}`);
+                    }
+                } else {
+                    parsedJsonFields[field] = updateData[field];
                 }
             }
         });
 
-        if (updateData.primaryContact && (!updateData.primaryContact.name || !updateData.primaryContact.email || !updateData.primaryContact.positionTitle || !updateData.primaryContact.telephoneNo)) {
+        if (parsedJsonFields.primaryContact) {
+            const pc = parsedJsonFields.primaryContact;
+            if (!pc.name || !pc.email || !pc.positionTitle || !pc.telephoneNo) {
+                return res.status(400).json({
+                    message: 'All Primary Contact fields (Name, Email, Position/Title, and Phone Number) must be populated'
+                });
+            }
+            application.primaryContact = pc;
+        }
+
+        if (parsedJsonFields.manufacturingFacility) {
+            application.manufacturingFacility = parsedJsonFields.manufacturingFacility;
+        }
+        if (parsedJsonFields.additionalFacilities !== undefined) {
+            application.additionalFacilities = Array.isArray(parsedJsonFields.additionalFacilities)
+                ? parsedJsonFields.additionalFacilities
+                : [];
+        }
+        if (parsedJsonFields.packagingPlant) {
+            application.packagingPlant = parsedJsonFields.packagingPlant;
+        }
+        if (parsedJsonFields.authorizedBy) {
+            const authBy = { ...parsedJsonFields.authorizedBy };
+            if (!authBy.dateAuthorized) {
+                delete authBy.dateAuthorized;
+            }
+            application.authorizedBy = {
+                ...(application.authorizedBy?.toObject ? application.authorizedBy.toObject() : (application.authorizedBy || {})),
+                ...authBy
+            };
+        }
+
+        // Assign non-enum scalar fields safely
+        const nonEnumScalars = [
+            'description',
+            'requestedDate',
+            'previousHalalAgency',
+            'supervisingHalalAgency',
+            'otherFoodSafetyProgram',
+            'marketTypeOther',
+            'brandTypeOther',
+            'geographicMarketsOther',
+            'geopoliticalRegion',
+            'nigerianState'
+        ];
+        nonEnumScalars.forEach(field => {
+            if (updateData[field] !== undefined) {
+                if (field === 'requestedDate' && !updateData[field]) return;
+                application[field] = updateData[field];
+            }
+        });
+
+        // Assign enum-restricted fields only when non-empty (avoid Mongoose enum validation errors on "")
+        const enumScalars = [
+            'hasAppliedBefore',
+            'hasBeenSupervisedBefore',
+            'marketType',
+            'brandType',
+            'usesPorkOrDerivatives',
+            'usesAnimalMeatOrDerivatives',
+            'usesGelatinOrCapsule',
+            'containsAlcohol',
+            'additivesOrFlavourContainAlcohol',
+            'usesGlycerineOrDerivatives'
+        ];
+        enumScalars.forEach(field => {
+            if (updateData[field] !== undefined && String(updateData[field]).trim() !== '') {
+                application[field] = updateData[field];
+            }
+        });
+
+        // Clear agency fields if answer is "no"
+        if (application.hasAppliedBefore === 'no') {
+            application.previousHalalAgency = '';
+        }
+        if (application.hasBeenSupervisedBefore === 'no') {
+            application.supervisingHalalAgency = '';
+        }
+
+        // Optional document replacements uploaded via req.files
+        if (req.files && Object.keys(req.files).length > 0) {
+            const docFields = ['mancapDocument', 'nafdacDocument', 'cacDocument', 'companyProfileDocument', 'rawMaterialsDocument'];
+            for (const field of docFields) {
+                const fileArr = req.files[field];
+                if (fileArr && fileArr[0]) {
+                    const uploaded = await uploadFileToGridFS(req, fileArr[0], application._id, 1, 0, true);
+                    application[field] = uploaded.path;
+                }
+            }
+        }
+
+        // Diff-sync productList with Product documents without losing existing product statuses/categories
+        if (updateData.productList !== undefined) {
+            const rawProducts = parseArrayField(updateData.productList);
+            const seenLower = new Set();
+            const normalizedProducts = [];
+            for (const name of rawProducts) {
+                const lower = name.toLowerCase();
+                if (!seenLower.has(lower)) {
+                    seenLower.add(lower);
+                    normalizedProducts.push(name);
+                }
+            }
+            application.productList = normalizedProducts;
+
+            const existingProducts = await productModel.find({ applicationId: application._id });
+            const existingByLower = new Map(existingProducts.map(p => [String(p.name || '').trim().toLowerCase(), p]));
+
+            const toDeleteIds = existingProducts
+                .filter(p => !seenLower.has(String(p.name || '').trim().toLowerCase()))
+                .map(p => p._id);
+
+            if (toDeleteIds.length > 0) {
+                await productModel.deleteMany({ _id: { $in: toDeleteIds } });
+            }
+
+            const toInsert = normalizedProducts
+                .filter(name => !existingByLower.has(name.toLowerCase()))
+                .map(name => ({
+                    name,
+                    companyId: application.companyId,
+                    applicationId: application._id,
+                    branchId: application.branchId,
+                    createdBy: application.company || req.user._id,
+                    status: 'requested'
+                }));
+
+            if (toInsert.length > 0) {
+                await productModel.insertMany(toInsert);
+            }
+        }
+
+        // Consume admin edit approval once saved so application re-locks until another approval
+        if (isAdmin) {
+            const completedAt = new Date();
+            const completedByName = req.user.fullName || req.user.email || 'Administrator';
+            application.editRequest = {
+                ...(application.editRequest?.toObject ? application.editRequest.toObject() : (application.editRequest || {})),
+                status: 'completed',
+                completedAt,
+                completedBy: req.user._id,
+                completedByName
+            };
+            if (Array.isArray(application.editRequest.history) && application.editRequest.history.length > 0) {
+                const latestIdx = application.editRequest.history.length - 1;
+                application.editRequest.history[latestIdx].status = 'completed';
+                application.editRequest.history[latestIdx].completedAt = completedAt;
+                application.editRequest.history[latestIdx].completedByName = completedByName;
+            }
+            application.markModified('editRequest');
+        }
+
+        await application.save();
+
+        const populatedApplication = await applicationModel.findById(application._id)
+            .populate('company', 'companyName registrationNo email phone companyContact contact address lga city state country')
+            .populate('branchId');
+
+        // Notify client when admin completes the approved edit
+        if (isAdmin) {
+            const companyOwner = await userModel.findOne({ registrationNo: application.companyId, isUnderCompany: false })
+                || await userModel.findById(application.company)
+                || await userModel.findOne({ registrationNo: application.companyId });
+
+            if (companyOwner) {
+                try {
+                    await new notificationModel({
+                        title: 'Application Updated',
+                        message: `Your approved edits for application (${application.applicationNumber}) have been applied by ${req.user.fullName || req.user.email || 'an administrator'}.`,
+                        forAdmin: false,
+                        type: 'application',
+                        companyId: companyOwner._id
+                    }).save();
+
+                    const recipients = await getCompanyRecipients(application.companyId, companyOwner);
+                    if (recipients.length > 0) {
+                        sendApplicationEditedByAdminEmail(
+                            recipients,
+                            companyOwner.companyName || companyOwner.fullName || 'Valued Client',
+                            application.applicationNumber,
+                            application._id,
+                            req.user.fullName || req.user.email || 'An Administrator',
+                            application.editRequest?.details || ''
+                        ).catch(err => console.error('Failed to send application updated email:', err));
+                    }
+                } catch (notifyErr) {
+                    console.error('Failed to notify client after admin edit:', notifyErr);
+                }
+            }
+        }
+
+        res.json(populatedApplication);
+    } catch (error) {
+        res.status(400).json({ message: error.message });
+    }
+};
+
+// Request client permission to edit a submitted application (Admin only)
+const requestApplicationEdit = async (req, res) => {
+    try {
+        const { details } = req.body;
+        if (typeof details !== 'string' || details.trim().length < 5) {
             return res.status(400).json({
-                message: 'All Primary Contact fields (Name, Email, Position/Title, and Phone Number) must be populated'
+                message: 'Please provide clear details of what you want to edit (at least 5 characters).'
             });
         }
 
-        // Clear agency fields if answer is "no"
-        if (updateData.hasAppliedBefore === 'no') {
-            updateData.previousHalalAgency = '';
+        const application = await applicationModel.findById(req.params.id);
+        if (!application) {
+            return res.status(404).json({ message: 'Application not found' });
         }
 
-        if (updateData.hasBeenSupervisedBefore === 'no') {
-            updateData.supervisingHalalAgency = '';
+        if (application.status === 'Rejected') {
+            return res.status(400).json({ message: 'Cannot request an edit for a rejected application.' });
         }
 
-        const updatedApplication = await applicationModel.findByIdAndUpdate(
-            req.params.id,
-            updateData,
-            { new: true }
-        );
+        if (application.editRequest?.status === 'pending') {
+            return res.status(400).json({
+                message: 'An edit request is already pending client approval for this application.'
+            });
+        }
 
-        res.json(updatedApplication);
+        if (application.editRequest?.status === 'approved') {
+            return res.status(400).json({
+                message: 'An edit request is already approved for this application. You can edit the application directly.'
+            });
+        }
+
+        const requestedAt = new Date();
+        const requestedByName = req.user.fullName || req.user.email || 'Administrator';
+        const trimmedDetails = details.trim();
+        const existingHistory = Array.isArray(application.editRequest?.history)
+            ? application.editRequest.history.map(item => (item?.toObject ? item.toObject() : item))
+            : [];
+
+        existingHistory.push({
+            status: 'pending',
+            details: trimmedDetails,
+            requestedBy: req.user._id,
+            requestedByName,
+            requestedAt
+        });
+
+        application.editRequest = {
+            status: 'pending',
+            details: trimmedDetails,
+            requestedBy: req.user._id,
+            requestedByName,
+            requestedAt,
+            respondedBy: undefined,
+            respondedByName: '',
+            respondedAt: undefined,
+            rejectionReason: '',
+            completedAt: undefined,
+            completedBy: undefined,
+            completedByName: '',
+            history: existingHistory
+        };
+        application.markModified('editRequest');
+        await application.save();
+
+        const populatedApplication = await applicationModel.findById(application._id)
+            .populate('company', 'companyName registrationNo email phone companyContact contact address lga city state country')
+            .populate('branchId');
+
+        const companyOwner = await userModel.findOne({ registrationNo: application.companyId, isUnderCompany: false })
+            || await userModel.findById(application.company)
+            || await userModel.findOne({ registrationNo: application.companyId });
+
+        if (companyOwner) {
+            try {
+                await new notificationModel({
+                    title: 'Edit Request for Application',
+                    message: `An administrator has requested permission to edit your application (${application.applicationNumber}).\n\nRequested changes:\n${trimmedDetails}`,
+                    forAdmin: false,
+                    showAsModal: true,
+                    type: 'application',
+                    companyId: companyOwner._id,
+                    actionType: 'respond_edit_request',
+                    actionData: {
+                        applicationId: application._id.toString(),
+                        applicationNumber: application.applicationNumber
+                    }
+                }).save();
+
+                const recipients = await getCompanyRecipients(application.companyId, companyOwner);
+                if (recipients.length > 0) {
+                    sendEditRequestEmail(
+                        recipients,
+                        companyOwner.companyName || companyOwner.fullName || 'Valued Client',
+                        application.applicationNumber,
+                        application._id,
+                        requestedByName,
+                        trimmedDetails,
+                        populatedApplication?.branchId?.branchName || '',
+                        requestedAt
+                    ).catch(err => console.error('Failed to send edit request email to client:', err));
+                }
+            } catch (notifyErr) {
+                console.error('Failed to send client edit request notification:', notifyErr);
+            }
+        }
+
+        res.json({
+            status: 'success',
+            message: 'Edit request sent to client',
+            application: populatedApplication
+        });
     } catch (error) {
-        res.status(400).json({ message: error.message });
+        console.error('Error requesting application edit:', error);
+        res.status(500).json({ message: error.message });
+    }
+};
+
+// Client accepts or rejects an admin edit request
+const respondToEditRequest = async (req, res) => {
+    try {
+        const { decision, rejectionReason } = req.body;
+        if (!['approved', 'rejected'].includes(decision)) {
+            return res.status(400).json({ message: 'Invalid decision. Must be "approved" or "rejected".' });
+        }
+
+        const application = await applicationModel.findById(req.params.id);
+        if (!application) {
+            return res.status(404).json({ message: 'Application not found' });
+        }
+
+        if (application.companyId !== req.user.registrationNo) {
+            return res.status(403).json({ message: 'Access denied. You do not own this application.' });
+        }
+
+        if (application.editRequest?.status !== 'pending') {
+            return res.status(400).json({ message: 'No pending edit request found for this application.' });
+        }
+
+        const respondedAt = new Date();
+        const respondedByName = req.user.fullName || req.user.companyName || req.user.email || 'Client';
+        const cleanRejectionReason = decision === 'rejected' ? String(rejectionReason || '').trim() : '';
+
+        application.editRequest.status = decision;
+        application.editRequest.respondedBy = req.user._id;
+        application.editRequest.respondedByName = respondedByName;
+        application.editRequest.respondedAt = respondedAt;
+        application.editRequest.rejectionReason = cleanRejectionReason;
+
+        if (Array.isArray(application.editRequest.history) && application.editRequest.history.length > 0) {
+            const latestIdx = application.editRequest.history.length - 1;
+            if (application.editRequest.history[latestIdx].status === 'pending') {
+                application.editRequest.history[latestIdx].status = decision;
+                application.editRequest.history[latestIdx].respondedBy = req.user._id;
+                application.editRequest.history[latestIdx].respondedByName = respondedByName;
+                application.editRequest.history[latestIdx].respondedAt = respondedAt;
+                application.editRequest.history[latestIdx].rejectionReason = cleanRejectionReason;
+            }
+        }
+        application.markModified('editRequest');
+        await application.save();
+
+        const populatedApplication = await applicationModel.findById(application._id)
+            .populate('company', 'companyName registrationNo email phone companyContact contact address lga city state country')
+            .populate('branchId');
+
+        const companyOwner = await userModel.findOne({ registrationNo: application.companyId, isUnderCompany: false })
+            || await userModel.findById(application.company);
+        const companyName = companyOwner?.companyName || companyOwner?.fullName || req.user.companyName || 'The client';
+
+        try {
+            await new notificationModel({
+                title: decision === 'approved' ? 'Application Edit Request Approved' : 'Application Edit Request Rejected',
+                message: decision === 'approved'
+                    ? `${companyName} approved the edit request for application (${application.applicationNumber}). You may now edit the application.`
+                    : `${companyName} rejected the edit request for application (${application.applicationNumber}).${cleanRejectionReason ? ` Reason: ${cleanRejectionReason}` : ''}`,
+                forAdmin: true,
+                type: 'application',
+                companyId: companyOwner?._id || req.user._id
+            }).save();
+
+            const emailSet = new Set();
+            if (application.editRequest?.requestedBy) {
+                const requester = await userModel.findById(application.editRequest.requestedBy).select('email').lean();
+                if (requester?.email) emailSet.add(requester.email);
+            }
+            const admins = await userModel.find({ role: { $in: ['admin', 'super admin'] } }).select('email').lean();
+            admins.forEach(a => {
+                if (a.email) emailSet.add(a.email);
+            });
+            const recipientEmails = Array.from(emailSet);
+            if (recipientEmails.length > 0) {
+                sendEditRequestResponseEmail(
+                    recipientEmails,
+                    companyName,
+                    application.applicationNumber,
+                    application._id,
+                    decision,
+                    cleanRejectionReason
+                ).catch(err => console.error('Failed to send edit request response email:', err));
+            }
+        } catch (notifyErr) {
+            console.error('Failed to notify admins of edit request response:', notifyErr);
+        }
+
+        res.json({
+            status: 'success',
+            message: decision === 'approved'
+                ? 'Edit request approved. The administrator can now update your application.'
+                : 'Edit request rejected.',
+            application: populatedApplication
+        });
+    } catch (error) {
+        console.error('Error responding to edit request:', error);
+        res.status(500).json({ message: error.message });
     }
 };
 
@@ -2021,6 +2442,8 @@ module.exports = {
     rejectApplication,
     acceptApplication,
     renewApplication,
+    requestApplicationEdit,
+    respondToEditRequest,
     updateProcessStep,
     processUpload
 };

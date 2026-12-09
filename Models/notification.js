@@ -42,6 +42,7 @@ const notificationSchema = new mongoose.Schema({
       'respond_audit_schedule', // Opens "Respond to Schedule" modal on Audits page
       'upload_nc_correction',   // Opens NC Correction upload modal on Audits page
       'view_audit',             // Highlights audit row on Audits page
+      'respond_edit_request',   // Opens Application Edit Request approval modal
       null
     ],
     default: null

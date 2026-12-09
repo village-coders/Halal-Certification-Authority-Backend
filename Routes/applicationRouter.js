@@ -10,6 +10,8 @@ const {
   acceptApplication,
   rejectApplication,
   renewApplication,
+  requestApplicationEdit,
+  respondToEditRequest,
   updateProcessStep,
   processUpload
 } = require('../Controllers/applicationController');
@@ -33,7 +35,17 @@ applicationRouter.post('/', isLoggedIn, resolveCompanyUser, processUpload.fields
 ]), createApplication);
 
 // PUT update application
-applicationRouter.put('/:id', isLoggedIn, updateApplication);
+applicationRouter.put('/:id', isLoggedIn, processUpload.fields([
+  { name: 'mancapDocument', maxCount: 1 },
+  { name: 'nafdacDocument', maxCount: 1 },
+  { name: 'cacDocument', maxCount: 1 },
+  { name: 'companyProfileDocument', maxCount: 1 },
+  { name: 'rawMaterialsDocument', maxCount: 1 }
+]), updateApplication);
+
+// Request / respond to admin edit access on an application
+applicationRouter.post('/:id/edit-request', isLoggedIn, adminOnly, requestApplicationEdit);
+applicationRouter.put('/:id/edit-request/respond', isLoggedIn, resolveCompanyUser, respondToEditRequest);
 
 // DELETE application
 applicationRouter.delete('/:id', isLoggedIn, deleteApplication);

@@ -307,6 +307,39 @@ const applicationSchema = new mongoose.Schema({
     issuedAt: { type: Date }
   },
 
+  // Admin Edit Request & Client Approval Workflow
+  editRequest: {
+    status: {
+      type: String,
+      enum: ['none', 'pending', 'approved', 'rejected', 'completed'],
+      default: 'none'
+    },
+    details: { type: String, default: '' },
+    requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'user' },
+    requestedByName: { type: String, default: '' },
+    requestedAt: { type: Date },
+    respondedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'user' },
+    respondedByName: { type: String, default: '' },
+    respondedAt: { type: Date },
+    rejectionReason: { type: String, default: '' },
+    completedAt: { type: Date },
+    completedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'user' },
+    completedByName: { type: String, default: '' },
+    history: [{
+      status: { type: String, enum: ['pending', 'approved', 'rejected', 'completed'] },
+      details: { type: String, default: '' },
+      requestedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'user' },
+      requestedByName: { type: String, default: '' },
+      requestedAt: { type: Date },
+      respondedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'user' },
+      respondedByName: { type: String, default: '' },
+      respondedAt: { type: Date },
+      rejectionReason: { type: String, default: '' },
+      completedAt: { type: Date },
+      completedByName: { type: String, default: '' }
+    }]
+  },
+
   createdAt: {
     type: Date,
     default: Date.now
