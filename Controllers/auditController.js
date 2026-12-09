@@ -488,10 +488,21 @@ const uploadNcCorrection = async (req, res) => {
             return res.status(400).json({ message: 'No correction files uploaded' });
         }
 
-        // Validate file sizes (20MB limit)
+        // Validate file sizes (20MB limit) and enforce PDF-only CAPA / NC correction uploads
         for (const fileObj of req.files) {
             if (fileObj.size > 20 * 1024 * 1024) {
                 return res.status(400).json({ message: `File "${fileObj.originalname}" exceeds the 20MB size limit.` });
+            }
+
+            const hasPdfExt = String(fileObj.originalname || '').toLowerCase().endsWith('.pdf');
+            const mime = String(fileObj.mimetype || '').toLowerCase();
+            const hasPdfMime = ['application/pdf', 'application/x-pdf'].includes(mime);
+            const hasPdfHeader = Buffer.isBuffer(fileObj.buffer) && fileObj.buffer.subarray(0, 4).toString('ascii') === '%PDF';
+
+            if (!hasPdfExt || !hasPdfMime || !hasPdfHeader) {
+                return res.status(400).json({
+                    message: `File "${fileObj.originalname}" is not a valid PDF document. Only PDF (.pdf) files are allowed for CAPA / NC correction uploads.`
+                });
             }
         }
 
