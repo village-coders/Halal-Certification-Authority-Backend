@@ -68,7 +68,7 @@ const applicationSchema = new mongoose.Schema({
       "With Shari'a Board", "Successful", "Audit Session", "NC Closed", 
       "Audit Report Submitted", "Audited", "Product Forms Received", 
       "Invoice Sent", "Payment Received", "Shari'a Board Review", 
-      "Application Successful"
+      "Application Successful", "Logsheet Rejected", "Active", "Expiring Soon", "Expired"
     ],
     default: 'Submitted'
   },
@@ -293,6 +293,8 @@ const applicationSchema = new mongoose.Schema({
     },
     // Step 7: Application Sent to Sharia Board
     shariaBoardSentAt: { type: Date },
+    shariaBoardApprovedAt: { type: Date },
+    shariaLogsheetRejectReason: { type: String, default: '' },
     // Step 8: Application Successful
     certificationApprovedAt: { type: Date },
     // Step 9: Certificate Processing

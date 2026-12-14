@@ -180,6 +180,7 @@ const createLogsheet = async (req, res) => {
             updatedApplication.processData.shariaLogsheetRejectReason = undefined; // Clear previous rejection reason
             // Advance processStep to 8 (Sharia Board Review)
             updatedApplication.processStep = Math.max(updatedApplication.processStep || 0, 8);
+            updatedApplication.markModified('processData');
             await updatedApplication.save();
 
             // Fetch all Sharia Board members and notify them
@@ -318,6 +319,7 @@ const rejectLogsheet = async (req, res) => {
             if (!application.processData) application.processData = {};
             application.processData.shariaBoardSentAt = undefined; // Clear sent timestamp so Create Logsheet button shows up
             application.processData.shariaLogsheetRejectReason = reason; // Store reason
+            application.markModified('processData');
             await application.save();
 
             // Create notification for auditors/admins
