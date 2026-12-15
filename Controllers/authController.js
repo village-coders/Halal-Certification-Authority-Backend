@@ -232,31 +232,6 @@ const adminLogin = async (req, res, next) => {
             })
         }
 
-        if (!user.isVerified) {
-            const now = new Date();
-            if (!user.verificationExp || user.verificationExp < now) {
-                const userFirstName = user.fullName ? user.fullName.split(" ")[0] : "Admin"
-                const newCode = generateRandomString(8)
-
-                user.verificationToken = newCode;
-                user.verificationExp = new Date(Date.now() + 10 * 60 * 1000); // valid for 10 mins
-                await user.save();
-
-
-                await sendVerificationEmailToAdmin(user.email, userFirstName.toUpperCase(), newCode);
-
-                return res.status(403).json({
-                    status: "error",
-                    message: "Email not verified. A new verification code has been sent. Check your spam if not appeared in inbox.",
-                });
-            }
-
-            return res.status(403).json({
-                status: "error",
-                message: "Email not verified. Please check your email for the verification code. Check your spam if not appeared in inbox.",
-            });
-        }
-
 
         const accessToken = jwt.sign(
             { id: user._id, name: user.fullName, email: user.email, role: user.role },

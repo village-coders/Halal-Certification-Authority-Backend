@@ -389,11 +389,8 @@ const createAdmin = async (req, res, next)=>{
         const salt = await bcrypt.genSalt(10)
         const hashedPassword = await bcrypt.hash(password, salt)
 
-        const token = generateRandomString(8)
-        const verificationExp = Date.now() + 300000
-
         const { privileges } = req.body
-        const admin = await userModel.create({ email: formattedEmail, fullName, role: "admin", contact, password: hashedPassword, isVerified: false, verificationToken: token, verificationExp, privileges})
+        const admin = await userModel.create({ email: formattedEmail, fullName, role: "admin", contact, password: hashedPassword, isVerified: true, verificationToken: null, verificationExp: null, privileges })
         
         if(!admin){
             return res.status(404).json({
@@ -401,13 +398,10 @@ const createAdmin = async (req, res, next)=>{
                 message: "could not sign up"
             })
         }
-        
-        const adminFirstName = fullName.split(" ")[0]
-        await sendVerificationEmailToAdmin(email, adminFirstName.toUpperCase(), token)
 
-        res.status(202).json({
+        res.status(201).json({
             status: "success",
-            message: "Sign up successful",
+            message: "Admin created successfully",
             admin
         })
 
