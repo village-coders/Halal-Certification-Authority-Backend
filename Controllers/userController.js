@@ -6,7 +6,8 @@ const { Readable } = require('stream');
 const bcrypt = require("bcryptjs");
 const sendVerificationEmail = require("../Services/Nodemailer/sendVerificationEmail");
 const sendVerificationEmailToAdmin = require("../Services/Nodemailer/sendVerificationEmailToAdmin");
-const sendBulkEmail = require("../Services/Nodemailer/sendBulkEmail");
+const BulkEmailLog = require("../Models/bulkEmailLog");
+const { runBulkEmailJob, enqueueBulkEmailJob, isJobActiveOrQueued } = require("../Services/Nodemailer/bulkEmailQueue");
 const { uploadToHybridStorage } = require("../Utils/fileUpload");
 const certificateModel = require("../Models/certificate");
 const invoiceModel = require("../Models/invoice");
@@ -554,6 +555,108 @@ const getClientList = async (req, res, next) => {
     }
 };
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const SYNC_BULK_EMAIL_THRESHOLD = 5;
+const STALE_JOB_WINDOW_MS = 15 * 60 * 1000;
+
+const assertAdminRole = (req, res) => {
+    const role = req?.user?.role?.toLowerCase()?.trim();
+    if (role !== "admin" && role !== "super admin") {
+        res.status(403).json({ message: "You must be an admin or super admin to access this route" });
+        return false;
+    }
+    return true;
+};
+
+const partitionEmails = (emails) => {
+    const validEmails = [];
+    const invalidEmails = [];
+    const seen = new Set();
+
+    for (const raw of emails || []) {
+        if (typeof raw !== "string") continue;
+        const email = raw.trim().toLowerCase();
+        if (!email || seen.has(email)) continue;
+        seen.add(email);
+        if (EMAIL_REGEX.test(email)) {
+            validEmails.push(email);
+        } else {
+            invalidEmails.push(email);
+        }
+    }
+
+    return { validEmails, invalidEmails };
+};
+
+const createAndDispatchBulkEmailJob = async ({
+    subject,
+    content,
+    validEmails,
+    invalidEmails,
+    user,
+    parentJobId = null,
+    res
+}) => {
+    const preFailed = invalidEmails.map((email) => ({
+        email,
+        error: "Invalid email address format",
+        attempts: 0,
+        failedAt: new Date()
+    }));
+
+    const allRecipients = [...validEmails, ...invalidEmails];
+    const job = await BulkEmailLog.create({
+        subject: String(subject).trim(),
+        content: String(content),
+        sentBy: {
+            adminId: user?._id,
+            adminName: user?.fullName || user?.companyName || "",
+            adminEmail: user?.email || ""
+        },
+        parentJobId,
+        status: "queued",
+        totalCount: allRecipients.length,
+        processedCount: preFailed.length,
+        sentCount: 0,
+        failedCount: preFailed.length,
+        recipients: allRecipients,
+        sentEmails: [],
+        failedRecipients: preFailed
+    });
+
+    if (validEmails.length <= SYNC_BULK_EMAIL_THRESHOLD) {
+        const finalJob = await runBulkEmailJob(job._id);
+        if (finalJob.sentCount === 0 && finalJob.failedCount > 0) {
+            return res.status(502).json({
+                status: "failed",
+                async: false,
+                message: finalJob.failedRecipients?.[0]?.error || "Failed to send email",
+                job: finalJob
+            });
+        }
+
+        const msg =
+            finalJob.failedCount > 0
+                ? `Sent to ${finalJob.sentCount} of ${finalJob.totalCount} recipients (${finalJob.failedCount} failed)`
+                : `Email sent to ${finalJob.sentCount} recipient${finalJob.sentCount === 1 ? "" : "s"}`;
+
+        return res.status(200).json({
+            status: finalJob.status === "partial" ? "partial" : "success",
+            async: false,
+            message: msg,
+            job: finalJob
+        });
+    }
+
+    enqueueBulkEmailJob(job._id);
+    return res.status(202).json({
+        status: "queued",
+        async: true,
+        message: `Queued bulk email to ${validEmails.length} recipient${validEmails.length === 1 ? "" : "s"}. Sending safely in the background (~2 seconds per email).`,
+        job
+    });
+};
+
 const sendBulkClientEmail = async (req, res, next) => {
     const { emails, subject, content } = req.body;
 
@@ -564,29 +667,125 @@ const sendBulkClientEmail = async (req, res, next) => {
         if (!subject || !content) {
             return res.status(400).json({ message: "Subject and content are required" });
         }
+        if (!assertAdminRole(req, res)) return;
 
-        const role = req?.user?.role?.toLowerCase()?.trim();
-        if (role !== "admin" && role !== "super admin") {
-            return res.status(403).json({ message: "You must be an admin or super admin to access this route" });
-        }
-
-        // Clean, validate and deduplicate recipient emails (supports client, admin, and super admin emails)
-        const cleanEmails = [...new Set(
-            emails
-                .filter(e => typeof e === "string")
-                .map(e => e.trim())
-                .filter(e => e.length > 0 && e.includes("@"))
-        )];
-
-        if (cleanEmails.length === 0) {
+        const { validEmails, invalidEmails } = partitionEmails(emails);
+        if (validEmails.length === 0) {
             return res.status(400).json({ message: "No valid recipient email addresses provided" });
         }
 
-        await sendBulkEmail(cleanEmails, subject, content);
+        return await createAndDispatchBulkEmailJob({
+            subject,
+            content,
+            validEmails,
+            invalidEmails,
+            user: req.user,
+            res
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+const getBulkEmailJobs = async (req, res, next) => {
+    try {
+        if (!assertAdminRole(req, res)) return;
+
+        const requestedLimit = parseInt(req.query.limit, 10);
+        const limit = Number.isFinite(requestedLimit) && requestedLimit > 0 ? Math.min(requestedLimit, 50) : 15;
+
+        const jobs = await BulkEmailLog.find()
+            .select("-content -recipients -sentEmails -failedRecipients")
+            .sort({ createdAt: -1 })
+            .limit(limit)
+            .lean();
 
         res.status(200).json({
             status: "success",
-            message: `Email sent to ${cleanEmails.length} recipients`
+            count: jobs.length,
+            jobs
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+const getBulkEmailJobById = async (req, res, next) => {
+    try {
+        if (!assertAdminRole(req, res)) return;
+
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: "Invalid bulk email job ID" });
+        }
+
+        const job = await BulkEmailLog.findById(id).lean();
+        if (!job) {
+            return res.status(404).json({ message: "Bulk email job not found" });
+        }
+
+        res.status(200).json({
+            status: "success",
+            job
+        });
+    } catch (error) {
+        next(error);
+    }
+};
+
+const retryBulkEmailJob = async (req, res, next) => {
+    try {
+        if (!assertAdminRole(req, res)) return;
+
+        const { id } = req.params;
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            return res.status(400).json({ message: "Invalid bulk email job ID" });
+        }
+
+        const original = await BulkEmailLog.findById(id).lean();
+        if (!original) {
+            return res.status(404).json({ message: "Bulk email job not found" });
+        }
+
+        const isRecentlyActive =
+            ["queued", "in_progress"].includes(original.status) &&
+            original.updatedAt &&
+            Date.now() - new Date(original.updatedAt).getTime() < STALE_JOB_WINDOW_MS;
+
+        if (isJobActiveOrQueued(original._id) || isRecentlyActive) {
+            return res.status(409).json({
+                message: "This bulk email job is currently still sending. Wait for it to finish before retrying."
+            });
+        }
+
+        const sentSet = new Set((original.sentEmails || []).map((e) => String(e).toLowerCase()));
+        const failedSet = new Set((original.failedRecipients || []).map((f) => String(f.email).toLowerCase()));
+
+        const failedEmails = (original.failedRecipients || []).map((f) => f.email);
+        // Include any recipients left unsent if the server restarted mid-job
+        const unsentEmails = (original.recipients || []).filter((email) => {
+            const lower = String(email).toLowerCase();
+            return !sentSet.has(lower) && !failedSet.has(lower);
+        });
+
+        const { validEmails, invalidEmails } = partitionEmails([...failedEmails, ...unsentEmails]);
+        if (validEmails.length === 0) {
+            return res.status(400).json({
+                message:
+                    invalidEmails.length > 0
+                        ? "Only malformed email addresses remain; fix them before resending."
+                        : "There are no failed or unsent recipients to retry for this job."
+            });
+        }
+
+        return await createAndDispatchBulkEmailJob({
+            subject: original.subject,
+            content: original.content,
+            validEmails,
+            invalidEmails,
+            user: req.user,
+            parentJobId: original._id,
+            res
         });
     } catch (error) {
         next(error);
@@ -605,5 +804,8 @@ module.exports = {
     updateAdmin,
     uploadSignature,
     getClientList,
-    sendBulkClientEmail
+    sendBulkClientEmail,
+    getBulkEmailJobs,
+    getBulkEmailJobById,
+    retryBulkEmailJob
 }

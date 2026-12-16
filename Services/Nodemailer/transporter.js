@@ -41,6 +41,21 @@ async function getGraphAccessToken() {
     return cachedToken;
 }
 
+function parseRetryAfterMs(headerVal) {
+    if (!headerVal) return 0;
+    const raw = String(headerVal).trim();
+    if (!raw) return 0;
+    const seconds = Number(raw);
+    if (!Number.isNaN(seconds) && seconds >= 0) {
+        return Math.ceil(seconds * 1000);
+    }
+    const targetDateMs = Date.parse(raw);
+    if (!Number.isNaN(targetDateMs)) {
+        return Math.max(0, targetDateMs - Date.now());
+    }
+    return 0;
+}
+
 function parseRecipients(to) {
     if (!to) return [];
     const list = Array.isArray(to) ? to : String(to).split(",");
@@ -128,7 +143,32 @@ async function sendMailViaGraph(mailOptions) {
     }
 
     const errData = await res.text();
-    throw new Error(`Microsoft Graph API error (${res.status}): ${errData}`);
+    if (res.status === 401) {
+        cachedToken = null;
+        tokenExpiresAt = 0;
+    }
+
+    let graphErrorCode = "";
+    let graphErrorMessage = "";
+    try {
+        const parsedErr = JSON.parse(errData);
+        graphErrorCode = parsedErr?.error?.code || "";
+        graphErrorMessage = parsedErr?.error?.message || "";
+    } catch {
+        // Response was not JSON
+    }
+
+    const err = new Error(`Microsoft Graph API error (${res.status}): ${errData}`);
+    err.statusCode = res.status;
+    err.graphErrorCode = graphErrorCode;
+    err.graphErrorMessage = graphErrorMessage;
+    err.retryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"));
+    err.isRetryable =
+        res.status === 429 ||
+        res.status === 401 ||
+        res.status === 408 ||
+        (res.status >= 500 && res.status < 600);
+    throw err;
 }
 
 const isGraphConfigured = Boolean(process.env.AZURE_CLIENT_ID && process.env.AZURE_CLIENT_SECRET);

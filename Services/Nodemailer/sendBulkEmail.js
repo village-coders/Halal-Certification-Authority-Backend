@@ -86,9 +86,126 @@ const formatBulkEmailContent = (rawContent) => {
   return formatted;
 };
 
-const sendBulkEmail = async (emails, subject, content) => {
+const DEFAULT_MAX_RETRIES = 4;
+const MAX_RETRY_DELAY_MS = 60000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const getJitterMs = () => 250 + Math.floor(Math.random() * 500);
+
+const isRetryableEmailError = (err) => {
+  if (!err) return false;
+
+  const status = err.statusCode ?? err.status ?? err.responseCode;
+  const code = String(err.graphErrorCode || err.code || "").toLowerCase();
+  const msg = String(err.graphErrorMessage || err.message || "").toLowerCase();
+
+  // Permanent failures must fail fast without retrying
+  if (code.includes("invalidrecipient") || msg.includes("invalidrecipient")) {
+    return false;
+  }
+  if (status === 400 || status === 403 || status === 404) {
+    return false;
+  }
+
+  if (err.isRetryable === true) {
+    return true;
+  }
+  if (status === 429 || status === 401 || status === 408 || (status >= 500 && status < 600)) {
+    return true;
+  }
+  if (
+    code.includes("applicationthrottled") ||
+    code.includes("mailboxconcurrency") ||
+    msg.includes("applicationthrottled") ||
+    msg.includes("mailboxconcurrency") ||
+    msg.includes("too many requests") ||
+    msg.includes("(429)")
+  ) {
+    return true;
+  }
+
+  const netCode = String(err.code || "").toUpperCase();
+  if (["ETIMEDOUT", "ECONNRESET", "ECONNREFUSED", "EAI_AGAIN", "ENOTFOUND"].includes(netCode)) {
+    return true;
+  }
+  if (msg.includes("fetch failed") || msg.includes("network") || msg.includes("socket hang up")) {
+    return true;
+  }
+
+  return false;
+};
+
+const computeRetryDelayMs = (err, attempt) => {
+  const retryAfterMs = Number(err?.retryAfterMs) || 0;
+  if (retryAfterMs > 0) {
+    return Math.min(Math.max(retryAfterMs, 2000) + getJitterMs(), MAX_RETRY_DELAY_MS);
+  }
+  return Math.min(3000 * Math.pow(2, attempt) + getJitterMs(), MAX_RETRY_DELAY_MS);
+};
+
+const formatFriendlyError = (err) => {
+  if (!err) return "Failed to send email";
+  if (err.graphErrorCode && err.graphErrorMessage) {
+    return `${err.graphErrorCode}: ${err.graphErrorMessage}`;
+  }
+  return err.graphErrorMessage || err.message || "Failed to send email";
+};
+
+const sendSingleWithRetry = async (recipient, mailPayload, maxRetries) => {
+  const fromAddress = `HDI <${process.env.EMAIL_USER}>`;
+  let attempts = 0;
+
+  while (attempts <= maxRetries) {
+    attempts += 1;
+    try {
+      const info = await transporter.sendMail({
+        from: fromAddress,
+        to: recipient,
+        subject: mailPayload.subject,
+        text: mailPayload.text,
+        html: mailPayload.html,
+      });
+      return {
+        email: recipient,
+        success: true,
+        messageId: info?.messageId,
+        attempts,
+      };
+    } catch (err) {
+      const canRetry = attempts <= maxRetries && isRetryableEmailError(err);
+      if (canRetry) {
+        const waitMs = computeRetryDelayMs(err, attempts - 1);
+        console.warn(
+          `⏳ Retrying bulk email to ${recipient} (attempt ${attempts + 1}/${maxRetries + 1}) in ${waitMs}ms — ${formatFriendlyError(err)}`
+        );
+        await sleep(waitMs);
+        continue;
+      }
+
+      const friendlyError = formatFriendlyError(err);
+      console.error(`❌ Failed to send bulk email to ${recipient}:`, err?.message || friendlyError);
+      return {
+        email: recipient,
+        success: false,
+        error: friendlyError,
+        attempts,
+      };
+    }
+  }
+
+  return {
+    email: recipient,
+    success: false,
+    error: "Exceeded maximum retry attempts",
+    attempts,
+  };
+};
+
+const sendBulkEmail = async (emails, subject, content, options = {}) => {
   try {
-    console.log(`📤 Sending bulk email to ${emails.length} recipients`);
+    const recipientList = Array.isArray(emails) ? emails : [];
+    console.log(`📤 Sending bulk email to ${recipientList.length} recipients`);
 
     const logoUrl = "https://hdiportal.com/assets/hdiLogo1-CjnI96Er.png";
     const formattedContent = formatBulkEmailContent(content);
@@ -124,28 +241,75 @@ const sendBulkEmail = async (emails, subject, content) => {
         </div>
       `;
 
-    // Send individually to each recipient so clients never see other clients' email addresses
-    const sendPromises = emails.map(async (recipient) => {
-      try {
-        const info = await transporter.sendMail({
-          from: `HDI <${process.env.EMAIL_USER}>`,
-          to: recipient,
-          subject: subject,
-          text: String(content || ""),
-          html: htmlContent,
-        });
-        return { email: recipient, success: true, messageId: info.messageId };
-      } catch (err) {
-        console.error(`❌ Failed to send bulk email to ${recipient}:`, err.message);
-        return { email: recipient, success: false, error: err.message };
+    const parsedEnvDelay = parseInt(process.env.BULK_EMAIL_DELAY_MS, 10);
+    const delayMs =
+      options.delayMs !== undefined && options.delayMs !== null
+        ? Math.max(0, Number(options.delayMs) || 0)
+        : recipientList.length > 5
+          ? !Number.isNaN(parsedEnvDelay) && parsedEnvDelay >= 0
+            ? parsedEnvDelay
+            : 2100
+          : 250;
+
+    const parsedEnvRetries = parseInt(process.env.BULK_EMAIL_MAX_RETRIES, 10);
+    const maxRetries =
+      options.maxRetries !== undefined && options.maxRetries !== null
+        ? Math.max(0, Number(options.maxRetries) || 0)
+        : !Number.isNaN(parsedEnvRetries) && parsedEnvRetries >= 0
+          ? parsedEnvRetries
+          : DEFAULT_MAX_RETRIES;
+
+    const mailPayload = {
+      subject,
+      text: String(content || ""),
+      html: htmlContent,
+    };
+
+    const results = [];
+    let sentCount = 0;
+    let failedCount = 0;
+
+    // Send strictly sequentially with pacing so we respect Exchange Online's
+    // 30 msgs/min and 4-concurrent-requests/mailbox limits while preserving
+    // concurrency headroom for transactional portal emails.
+    for (let i = 0; i < recipientList.length; i++) {
+      const recipient = recipientList[i];
+      const startedAt = Date.now();
+
+      const result = await sendSingleWithRetry(recipient, mailPayload, maxRetries);
+      results.push(result);
+
+      if (result.success) {
+        sentCount += 1;
+      } else {
+        failedCount += 1;
       }
-    });
 
-    const results = await Promise.all(sendPromises);
-    const successCount = results.filter((r) => r.success).length;
-    const failCount = results.filter((r) => !r.success).length;
+      if (typeof options.onProgress === "function") {
+        try {
+          await options.onProgress({
+            ...result,
+            index: i,
+            processedCount: i + 1,
+            sentCount,
+            failedCount,
+            totalCount: recipientList.length,
+          });
+        } catch (progressErr) {
+          console.error("Bulk email onProgress error:", progressErr?.message || progressErr);
+        }
+      }
 
-    console.log(`📧 Bulk email delivery complete: ${successCount} sent successfully, ${failCount} failed.`);
+      if (i < recipientList.length - 1 && delayMs > 0) {
+        const elapsed = Date.now() - startedAt;
+        const remainingWait = delayMs - elapsed;
+        if (remainingWait > 0) {
+          await sleep(remainingWait);
+        }
+      }
+    }
+
+    console.log(`📧 Bulk email delivery complete: ${sentCount} sent successfully, ${failedCount} failed.`);
     return results;
   } catch (error) {
     console.error("Bulk Email Error:", error);
@@ -155,3 +319,4 @@ const sendBulkEmail = async (emails, subject, content) => {
 
 module.exports = sendBulkEmail;
 module.exports.formatBulkEmailContent = formatBulkEmailContent;
+module.exports.isRetryableEmailError = isRetryableEmailError;
