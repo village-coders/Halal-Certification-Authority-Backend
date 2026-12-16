@@ -651,7 +651,7 @@ const cleanupOldPDFs = async (daysOld = 90) => {
 const sendRenewalReminder = async (req, res, next) => {
     try {
         const { id } = req.params;
-        const certificate = await certificateModel.findById(id).populate('companyId');
+        const certificate = await certificateModel.findById(id);
         
         if (!certificate) {
             return res.status(404).json({ message: 'Certificate not found' });

@@ -23,10 +23,10 @@ certificateRouter.post('/generate/:id', generateCertificate);
 certificateRouter.get('/:id/download', isLoggedIn, downloadCertificate);
 
 // POST renew certificate
-certificateRouter.post('/renew/:id', isAdmin, renewCertificate);
+certificateRouter.post('/renew/:id', isLoggedIn, isAdmin, renewCertificate);
 
 // POST send renewal reminder
-certificateRouter.post('/:id/remind', isAdmin, sendRenewalReminder);
+certificateRouter.post('/:id/remind', isLoggedIn, isAdmin, sendRenewalReminder);
 
 // GET expiring certificates
 certificateRouter.get('/expiring/soon', getExpiringCertificates);
