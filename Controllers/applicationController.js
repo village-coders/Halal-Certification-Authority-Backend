@@ -43,6 +43,30 @@ const getCompanyRecipients = async (registrationNo, fallbackUser) => {
     return emails.length > 0 ? emails : (fallbackUser?.email ? [fallbackUser.email] : []);
 };
 
+const submissionLocks = new Map();
+
+const extractIdempotencyKey = (req) => {
+    const raw = req.body?.idempotencyKey || req.headers?.['x-idempotency-key'];
+    if (typeof raw !== 'string') return undefined;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === 'undefined' || trimmed === 'null') return undefined;
+    return trimmed;
+};
+
+const withSubmissionLock = async (lockKey, fn) => {
+    const prev = submissionLocks.get(lockKey) || Promise.resolve();
+    const run = prev.catch(() => {}).then(fn);
+    const tail = run.then(() => undefined, () => undefined);
+    submissionLocks.set(lockKey, tail);
+    try {
+        return await run;
+    } finally {
+        if (submissionLocks.get(lockKey) === tail) {
+            submissionLocks.delete(lockKey);
+        }
+    }
+};
+
 // Configure multer for process file uploads (20MB limit)
 const processUpload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 20 * 1024 * 1024 } });
 
@@ -238,253 +262,343 @@ const createApplication = async (req, res) => {
             return res.status(400).json({ message: 'Invalid branch selected' });
         }
 
-        // Check application eligibility & duplicate in-progress applications
-        if (category === 'Ad-On Application' || category === 'Ad-On') {
-            // 1. Verify that this branch has at least one existing (non-rejected) application (ongoing or certified) or certificate
-            const branchAppIds = await applicationModel.find({ branchId: branchId }).distinct('_id');
-            const hasExistingApp = await applicationModel.findOne({
-                branchId: branchId,
-                status: { $ne: "Rejected" }
-            });
-            const hasCertificate = await certificateModel.findOne({
-                $or: [
-                    { branchId: branchId },
-                    { applicationId: { $in: branchAppIds } }
-                ],
-                status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
-            });
+        const idempotencyKey = extractIdempotencyKey(req);
+        const lockKey =
+            category === 'Ad-On Application' || category === 'Ad-On'
+                ? `addon:${company.registrationNo}:${branchId}`
+                : category === 'Renewal Application'
+                    ? `renewal:${company.registrationNo}:${branchId}:${req.body.renewedCertificateId || req.body.renewedApplicationId || 'branch'}`
+                    : `initial:${company.registrationNo}:${branchId}`;
 
-            if (!hasExistingApp && !hasCertificate) {
-                return res.status(400).json({
-                    message: `This site (${branch.branchName}) does not have an existing application yet. Please submit an Initial Certification application for this site first.`
+        const lockResult = await withSubmissionLock(lockKey, async () => {
+            if (idempotencyKey) {
+                const existingByKey = await applicationModel.findOne({
+                    idempotencyKey,
+                    company: company._id
                 });
+                if (existingByKey) {
+                    return { deduplicated: true, application: existingByKey };
+                }
             }
 
-            // 2. Check if an active Ad-On application is already in progress for this branch
-            const existingAdOn = await applicationModel.findOne({
-                companyId: company.registrationNo,
-                branchId: branchId,
-                category: { $in: ["Ad-On Application", "Ad-On"] },
-                status: { $nin: ["Issued", "Rejected", "Expired"] }
-            });
-
-            if (existingAdOn) {
-                return res.status(400).json({
-                    message: `An active Ad-On application is already in progress for this branch (${branch.branchName}).`
-                });
-            }
-        } else if (category === 'Renewal Application') {
-            const { renewedCertificateId, renewedApplicationId } = req.body;
-            const inactiveRenewalStatuses = ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"];
-
-            if (renewedCertificateId) {
-                const existingRenewal = await applicationModel.findOne({
-                    companyId: company.registrationNo,
-                    renewedCertificateId: renewedCertificateId,
-                    category: "Renewal Application",
-                    status: { $nin: inactiveRenewalStatuses }
-                });
-
-                if (existingRenewal) {
-                    return res.status(400).json({
-                        message: `An active renewal application is already in progress for this certificate.`
-                    });
-                }
-            } else if (renewedApplicationId) {
-                const existingRenewal = await applicationModel.findOne({
-                    companyId: company.registrationNo,
-                    renewedApplicationId: renewedApplicationId,
-                    category: "Renewal Application",
-                    status: { $nin: inactiveRenewalStatuses }
-                });
-
-                if (existingRenewal) {
-                    return res.status(400).json({
-                        message: `An active renewal application is already in progress for this application.`
-                    });
-                }
-            } else {
-                const totalBranchCerts = await certificateModel.countDocuments({
-                    companyId: company.registrationNo,
+            // Check application eligibility & duplicate in-progress applications
+            if (category === 'Ad-On Application' || category === 'Ad-On') {
+                // 1. Verify that this branch has at least one existing (non-rejected) application (ongoing or certified) or certificate
+                const branchAppIds = await applicationModel.find({ branchId: branchId }).distinct('_id');
+                const hasExistingApp = await applicationModel.findOne({
                     branchId: branchId,
+                    status: { $ne: "Rejected" }
+                });
+                const hasCertificate = await certificateModel.findOne({
+                    $or: [
+                        { branchId: branchId },
+                        { applicationId: { $in: branchAppIds } }
+                    ],
                     status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
                 });
-                const activeRenewals = await applicationModel.countDocuments({
+
+                if (!hasExistingApp && !hasCertificate) {
+                    return {
+                        errorStatus: 400,
+                        errorPayload: {
+                            message: `This site (${branch.branchName}) does not have an existing application yet. Please submit an Initial Certification application for this site first.`
+                        }
+                    };
+                }
+
+                // 2. Check if an active Ad-On application is already in progress for this branch
+                const existingAdOn = await applicationModel.findOne({
                     companyId: company.registrationNo,
                     branchId: branchId,
-                    category: "Renewal Application",
-                    status: { $nin: inactiveRenewalStatuses }
+                    category: { $in: ["Ad-On Application", "Ad-On"] },
+                    status: { $nin: ["Issued", "Rejected", "Expired"] }
                 });
 
-                if (totalBranchCerts > 0 && activeRenewals >= totalBranchCerts) {
-                    return res.status(400).json({
-                        message: `All certificates for this branch (${branch.branchName}) already have active renewal applications in progress.`
-                    });
-                } else if (totalBranchCerts === 0 && activeRenewals > 0) {
-                    return res.status(400).json({
-                        message: `An active renewal application is already in progress for this branch (${branch.branchName}).`
-                    });
+                if (existingAdOn) {
+                    return {
+                        errorStatus: 400,
+                        errorPayload: {
+                            message: `An active Ad-On application is already in progress for this branch (${branch.branchName}).`
+                        }
+                    };
                 }
-            }
-        } else {
-            // Check if there is an active initial application for this branch
-            const existingApplication = await applicationModel.findOne({
-                branchId: branchId,
-                category: { $nin: ['Renewal Application', 'Ad-On Application', 'Ad-On'] },
-                status: { $nin: ["Rejected", "Expired"] }
-            });
+            } else if (category === 'Renewal Application') {
+                const { renewedCertificateId, renewedApplicationId } = req.body;
+                const inactiveRenewalStatuses = ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"];
 
-            if (existingApplication) {
-                return res.status(400).json({
-                    message: `An initial application already exists for this site (${branch.branchName}). To certify additional products for this site, please apply for an Ad-On Application.`
-                });
-            }
+                if (renewedCertificateId) {
+                    const existingRenewal = await applicationModel.findOne({
+                        companyId: company.registrationNo,
+                        renewedCertificateId: renewedCertificateId,
+                        category: "Renewal Application",
+                        status: { $nin: inactiveRenewalStatuses }
+                    });
 
-            // Also check if there is an existing certificate for this branch
-            const branchAppIds = await applicationModel.find({ branchId: branchId }).distinct('_id');
-            const existingCert = await certificateModel.findOne({
-                $or: [
-                    { branchId: branchId },
-                    { applicationId: { $in: branchAppIds } }
-                ],
-                status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
-            });
+                    if (existingRenewal) {
+                        return {
+                            errorStatus: 400,
+                            errorPayload: {
+                                message: `An active renewal application is already in progress for this certificate.`
+                            }
+                        };
+                    }
+                } else if (renewedApplicationId) {
+                    const existingRenewal = await applicationModel.findOne({
+                        companyId: company.registrationNo,
+                        renewedApplicationId: renewedApplicationId,
+                        category: "Renewal Application",
+                        status: { $nin: inactiveRenewalStatuses }
+                    });
 
-            if (existingCert) {
-                return res.status(400).json({
-                    message: `This site (${branch.branchName}) is already certified. To certify additional products for this site, please apply for an Ad-On Application.`
-                });
-            }
-        }
+                    if (existingRenewal) {
+                        return {
+                            errorStatus: 400,
+                            errorPayload: {
+                                message: `An active renewal application is already in progress for this application.`
+                            }
+                        };
+                    }
+                } else {
+                    const totalBranchCerts = await certificateModel.countDocuments({
+                        companyId: company.registrationNo,
+                        branchId: branchId,
+                        status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
+                    });
+                    const activeRenewals = await applicationModel.countDocuments({
+                        companyId: company.registrationNo,
+                        branchId: branchId,
+                        category: "Renewal Application",
+                        status: { $nin: inactiveRenewalStatuses }
+                    });
 
-        // Generate application number & type
-        const timestamp = Date.now().toString().slice(-8);
-        const prefix = company.companyName?.slice(0, 2).toUpperCase();
-
-        let applicationNumber;
-        let appType = "New";
-        if (category === 'Renewal Application') {
-            applicationNumber = `${prefix}REN-${timestamp}`;
-            appType = "Renewal";
-        } else if (category === 'Ad-On Application' || category === 'Ad-On') {
-            applicationNumber = `${prefix}ADD-${timestamp}`;
-            appType = "Ad-On";
-        } else {
-            applicationNumber = `${prefix}-APP-${timestamp}`;
-            appType = "New";
-        }
-
-        // Process foodSafetyPrograms if it's a string
-        let foodSafetyPrograms = req.body.foodSafetyPrograms;
-        if (typeof foodSafetyPrograms === 'string') {
-            foodSafetyPrograms = foodSafetyPrograms.split(',').filter(p => p.trim() !== '');
-        }
-
-        // Process productList (supports JSON array string, array, or comma-separated string)
-        let productList = req.body.productList;
-        if (typeof productList === 'string') {
-            const trimmedList = productList.trim();
-            if (trimmedList.startsWith('[')) {
-                try {
-                    productList = JSON.parse(trimmedList);
-                } catch {
-                    productList = trimmedList.split(',');
+                    if (totalBranchCerts > 0 && activeRenewals >= totalBranchCerts) {
+                        return {
+                            errorStatus: 400,
+                            errorPayload: {
+                                message: `All certificates for this branch (${branch.branchName}) already have active renewal applications in progress.`
+                            }
+                        };
+                    } else if (totalBranchCerts === 0 && activeRenewals > 0) {
+                        return {
+                            errorStatus: 400,
+                            errorPayload: {
+                                message: `An active renewal application is already in progress for this branch (${branch.branchName}).`
+                            }
+                        };
+                    }
                 }
             } else {
-                productList = trimmedList.split(',');
+                // Check if there is an active initial application for this branch
+                const existingApplication = await applicationModel.findOne({
+                    branchId: branchId,
+                    category: { $nin: ['Renewal Application', 'Ad-On Application', 'Ad-On'] },
+                    status: { $nin: ["Rejected", "Expired"] }
+                });
+
+                if (existingApplication) {
+                    return {
+                        errorStatus: 400,
+                        errorPayload: {
+                            message: `An initial application already exists for this site (${branch.branchName}). To certify additional products for this site, please apply for an Ad-On Application.`
+                        }
+                    };
+                }
+
+                // Also check if there is an existing certificate for this branch
+                const branchAppIds = await applicationModel.find({ branchId: branchId }).distinct('_id');
+                const existingCert = await certificateModel.findOne({
+                    $or: [
+                        { branchId: branchId },
+                        { applicationId: { $in: branchAppIds } }
+                    ],
+                    status: { $in: ["Active", "Expiring Soon", "Expired", "Renewal"] }
+                });
+
+                if (existingCert) {
+                    return {
+                        errorStatus: 400,
+                        errorPayload: {
+                            message: `This site (${branch.branchName}) is already certified. To certify additional products for this site, please apply for an Ad-On Application.`
+                        }
+                    };
+                }
             }
-        }
-        productList = Array.isArray(productList)
-            ? productList.map(p => String(p).trim()).filter(Boolean)
-            : [];
 
-        // Process geographicMarkets if it's a string
-        let geographicMarkets = req.body.geographicMarkets;
-        if (typeof geographicMarkets === 'string') {
-            geographicMarkets = geographicMarkets.split(',').filter(m => m.trim() !== '');
-        }
+            // Generate application number & type
+            const timestamp = Date.now().toString().slice(-8);
+            const prefix = company.companyName?.slice(0, 2).toUpperCase();
 
-        // Helper function for safe JSON parsing
-        const safeParse = (data) => {
-            if (!data) return {};
-            if (typeof data !== 'string') return data;
+            let applicationNumber;
+            let appType = "New";
+            if (category === 'Renewal Application') {
+                applicationNumber = `${prefix}REN-${timestamp}`;
+                appType = "Renewal";
+            } else if (category === 'Ad-On Application' || category === 'Ad-On') {
+                applicationNumber = `${prefix}ADD-${timestamp}`;
+                appType = "Ad-On";
+            } else {
+                applicationNumber = `${prefix}-APP-${timestamp}`;
+                appType = "New";
+            }
+
+            // Process foodSafetyPrograms if it's a string
+            let foodSafetyPrograms = req.body.foodSafetyPrograms;
+            if (typeof foodSafetyPrograms === 'string') {
+                foodSafetyPrograms = foodSafetyPrograms.split(',').filter(p => p.trim() !== '');
+            }
+
+            // Process productList (supports JSON array string, array, or comma-separated string)
+            let productList = req.body.productList;
+            if (typeof productList === 'string') {
+                const trimmedList = productList.trim();
+                if (trimmedList.startsWith('[')) {
+                    try {
+                        productList = JSON.parse(trimmedList);
+                    } catch {
+                        productList = trimmedList.split(',');
+                    }
+                } else {
+                    productList = trimmedList.split(',');
+                }
+            }
+            productList = Array.isArray(productList)
+                ? productList.map(p => String(p).trim()).filter(Boolean)
+                : [];
+
+            // Process geographicMarkets if it's a string
+            let geographicMarkets = req.body.geographicMarkets;
+            if (typeof geographicMarkets === 'string') {
+                geographicMarkets = geographicMarkets.split(',').filter(m => m.trim() !== '');
+            }
+
+            // Helper function for safe JSON parsing
+            const safeParse = (data) => {
+                if (!data) return {};
+                if (typeof data !== 'string') return data;
+                try {
+                    return JSON.parse(data);
+                } catch (e) {
+                    throw new Error(`Invalid JSON format in field: ${data}`);
+                }
+            };
+
+            // Handle JSON fields safely
+            const manufacturingFacility = safeParse(req.body.manufacturingFacility);
+            const additionalFacilities = req.body.additionalFacilities ?
+                (typeof req.body.additionalFacilities === 'string' ? JSON.parse(req.body.additionalFacilities) : req.body.additionalFacilities)
+                : [];
+            const packagingPlant = safeParse(req.body.packagingPlant);
+            const authorizedBy = safeParse(req.body.authorizedBy);
+            const primaryContact = safeParse(req.body.primaryContact);
+
+            const applicationData = {
+                ...req.body,
+                type: appType,
+                applicationNumber,
+                companyId: company.registrationNo,
+                company: company._id,
+                requestedDate: req.body.requestedDate || new Date(),
+                foodSafetyPrograms,
+                productList,
+                geographicMarkets,
+                manufacturingFacility,
+                additionalFacilities,
+                packagingPlant,
+                authorizedBy,
+                primaryContact,
+                renewedCertificateId: req.body.renewedCertificateId || undefined,
+                renewedApplicationId: req.body.renewedApplicationId || undefined
+            };
+            if (idempotencyKey) {
+                applicationData.idempotencyKey = idempotencyKey;
+            } else {
+                delete applicationData.idempotencyKey;
+            }
+
+            // Validate required fields
+            if (!applicationData.primaryContact || !applicationData.primaryContact.name || !applicationData.primaryContact.email || !applicationData.primaryContact.positionTitle || !applicationData.primaryContact.telephoneNo) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        message: 'All Primary Contact fields (Name, Email, Position/Title, and Phone Number) are required and compulsory'
+                    }
+                };
+            }
+
+            if (!req.files || !req.files['rawMaterialsDocument'] || req.files['rawMaterialsDocument'].length === 0) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        message: 'List of raw materials document is compulsory'
+                    }
+                };
+            }
+
+            if (!applicationData.hasAppliedBefore) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        message: 'Has the company ever applied for Halal certification previously? is required'
+                    }
+                };
+            }
+
+            if (!applicationData.hasBeenSupervisedBefore) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        message: 'Has the factory ever been supervised before? is required'
+                    }
+                };
+            }
+
+            if (!applicationData.foodSafetyPrograms || applicationData.foodSafetyPrograms.length === 0) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        message: 'Please state all food safety programs implemented at the factory'
+                    }
+                };
+            }
+
+            // Clear agency fields if answer is "no"
+            if (applicationData.hasAppliedBefore === 'no') {
+                applicationData.previousHalalAgency = '';
+            }
+
+            if (applicationData.hasBeenSupervisedBefore === 'no') {
+                applicationData.supervisingHalalAgency = '';
+            }
+
             try {
-                return JSON.parse(data);
-            } catch (e) {
-                throw new Error(`Invalid JSON format in field: ${data}`);
+                const application = new applicationModel(applicationData);
+                const savedApplication = await application.save();
+                return { deduplicated: false, application: savedApplication, productList };
+            } catch (saveErr) {
+                if (saveErr.code === 11000 && idempotencyKey && saveErr.keyPattern?.idempotencyKey) {
+                    const existingByKey = await applicationModel.findOne({
+                        idempotencyKey,
+                        company: company._id
+                    });
+                    if (existingByKey) {
+                        return { deduplicated: true, application: existingByKey };
+                    }
+                }
+                throw saveErr;
             }
-        };
+        });
 
-        // Handle JSON fields safely
-        const manufacturingFacility = safeParse(req.body.manufacturingFacility);
-        const additionalFacilities = req.body.additionalFacilities ?
-            (typeof req.body.additionalFacilities === 'string' ? JSON.parse(req.body.additionalFacilities) : req.body.additionalFacilities)
-            : [];
-        const packagingPlant = safeParse(req.body.packagingPlant);
-        const authorizedBy = safeParse(req.body.authorizedBy);
-        const primaryContact = safeParse(req.body.primaryContact);
-
-        const applicationData = {
-            ...req.body,
-            type: appType,
-            applicationNumber,
-            companyId: company.registrationNo,
-            company: company._id,
-            requestedDate: req.body.requestedDate || new Date(),
-            foodSafetyPrograms,
-            productList,
-            geographicMarkets,
-            manufacturingFacility,
-            additionalFacilities,
-            packagingPlant,
-            authorizedBy,
-            primaryContact,
-            renewedCertificateId: req.body.renewedCertificateId || undefined,
-            renewedApplicationId: req.body.renewedApplicationId || undefined
-        };
-
-        // Validate required fields
-        if (!applicationData.primaryContact || !applicationData.primaryContact.name || !applicationData.primaryContact.email || !applicationData.primaryContact.positionTitle || !applicationData.primaryContact.telephoneNo) {
-            return res.status(400).json({
-                message: 'All Primary Contact fields (Name, Email, Position/Title, and Phone Number) are required and compulsory'
-            });
+        if (lockResult.errorStatus) {
+            return res.status(lockResult.errorStatus).json(lockResult.errorPayload);
         }
 
-        if (!req.files || !req.files['rawMaterialsDocument'] || req.files['rawMaterialsDocument'].length === 0) {
-            return res.status(400).json({
-                message: 'List of raw materials document is compulsory'
-            });
+        if (lockResult.deduplicated) {
+            return res.status(200).json(lockResult.application);
         }
 
-        if (!applicationData.hasAppliedBefore) {
-            return res.status(400).json({
-                message: 'Has the company ever applied for Halal certification previously? is required'
-            });
-        }
-
-        if (!applicationData.hasBeenSupervisedBefore) {
-            return res.status(400).json({
-                message: 'Has the factory ever been supervised before? is required'
-            });
-        }
-
-        if (!applicationData.foodSafetyPrograms || applicationData.foodSafetyPrograms.length === 0) {
-            return res.status(400).json({
-                message: 'Please state all food safety programs implemented at the factory'
-            });
-        }
-
-        // Clear agency fields if answer is "no"
-        if (applicationData.hasAppliedBefore === 'no') {
-            applicationData.previousHalalAgency = '';
-        }
-
-        if (applicationData.hasBeenSupervisedBefore === 'no') {
-            applicationData.supervisingHalalAgency = '';
-        }
-
-        const application = new applicationModel(applicationData);
-        const savedApplication = await application.save();
+        const savedApplication = lockResult.application;
+        const applicationNumber = savedApplication.applicationNumber;
+        const productList = lockResult.productList;
 
         // Upload documents if they exist
         const fileFields = ['mancapDocument', 'nafdacDocument', 'cacDocument', 'companyProfileDocument', 'rawMaterialsDocument'];
@@ -578,12 +692,12 @@ const { buildFileUrl } = require('../Utils/urlHelper');
 
         // Helper to scope renewal product cleanup strictly to the renewed application/branch (preserving Ad-On & other applications' products)
         const cleanupRenewedProducts = async () => {
-            if (applicationData.renewedApplicationId) {
-                await productModel.deleteMany({ applicationId: applicationData.renewedApplicationId });
+            if (savedApplication.renewedApplicationId) {
+                await productModel.deleteMany({ applicationId: savedApplication.renewedApplicationId });
                 return;
             }
-            if (applicationData.renewedCertificateId) {
-                const renewedCert = await certificateModel.findById(applicationData.renewedCertificateId).select('applicationId branchId');
+            if (savedApplication.renewedCertificateId) {
+                const renewedCert = await certificateModel.findById(savedApplication.renewedCertificateId).select('applicationId branchId');
                 if (renewedCert?.applicationId) {
                     await productModel.deleteMany({ applicationId: renewedCert.applicationId });
                     return;
@@ -1359,84 +1473,130 @@ const acceptApplication = async (req, res) => {
 
 const renewApplication = async (req, res) => {
     const { id } = req.params;
+    const idempotencyKey = extractIdempotencyKey(req);
+
     try {
-        const sourceApplication = await applicationModel.findById(id);
+        const lockResult = await withSubmissionLock(`renew-endpoint:${id}`, async () => {
+            if (idempotencyKey) {
+                const existingByKey = await applicationModel.findOne({ idempotencyKey });
+                if (existingByKey) {
+                    return { deduplicated: true, application: existingByKey };
+                }
+            }
 
-        if (!sourceApplication) {
-            return res.status(404).json({
-                status: "error",
-                message: "No application with this id found"
+            const sourceApplication = await applicationModel.findById(id);
+
+            if (!sourceApplication) {
+                return {
+                    errorStatus: 404,
+                    errorPayload: {
+                        status: "error",
+                        message: "No application with this id found"
+                    }
+                };
+            }
+
+            // Check if an active renewal application for this specific source application already exists
+            const existingRenewal = await applicationModel.findOne({
+                companyId: sourceApplication.companyId,
+                renewedApplicationId: sourceApplication._id,
+                category: "Renewal Application",
+                status: { $nin: ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"] }
             });
-        }
 
-        // Check if an active renewal application for this specific source application already exists
-        const existingRenewal = await applicationModel.findOne({
-            companyId: sourceApplication.companyId,
-            renewedApplicationId: sourceApplication._id,
-            category: "Renewal Application",
-            status: { $nin: ["Issued", "Rejected", "Expired", "Active", "Expiring Soon", "Certified", "Cancelled"] }
+            if (existingRenewal) {
+                return {
+                    errorStatus: 400,
+                    errorPayload: {
+                        status: "error",
+                        message: `An active renewal application for '${sourceApplication.applicationNumber || sourceApplication.category}' already exists. Please complete or cancel the existing one before starting a new renewal.`
+                    }
+                };
+            }
+
+            const sourceCert = await certificateModel.findOne({
+                applicationId: sourceApplication._id,
+                status: { $ne: 'Inactive' }
+            }).sort({ createdAt: -1 });
+
+            const isAdOnSource = sourceApplication.type === 'Ad-On' ||
+                sourceApplication.category?.toLowerCase().includes('ad-on') ||
+                sourceCert?.certificateType?.toLowerCase().includes('ad-on');
+
+            // Clone the application data
+            const applicationObj = sourceApplication.toObject();
+
+            // Remove identifier fields
+            delete applicationObj._id;
+            delete applicationObj.idempotencyKey;
+            delete applicationObj.createdAt;
+            delete applicationObj.updatedAt;
+            delete applicationObj.__v;
+
+            // Generate new application number
+            const timestamp = Date.now().toString().slice(-8);
+            const prefix = sourceApplication.applicationNumber?.split('-')[0] || "REN";
+            const newApplicationNumber = `${prefix}-REN-${timestamp}`;
+
+            // Set renewal specific fields
+            const renewalApplicationData = {
+                ...applicationObj,
+                applicationNumber: newApplicationNumber,
+                category: "Renewal Application",
+                status: "Submitted",
+                type: "Renewal",
+                renewedApplicationId: sourceApplication._id,
+                renewedCertificateId: sourceCert?._id || undefined,
+                description: isAdOnSource
+                    ? (applicationObj.description?.toLowerCase().includes('ad-on')
+                        ? applicationObj.description
+                        : `Ad-On Renewal for ${sourceApplication.applicationNumber}`)
+                    : applicationObj.description,
+                requestedDate: new Date(),
+                processStep: 1,
+                processData: {}
+            };
+            if (idempotencyKey) {
+                renewalApplicationData.idempotencyKey = idempotencyKey;
+            }
+
+            let newApplication;
+            try {
+                newApplication = new applicationModel(renewalApplicationData);
+                await newApplication.save();
+            } catch (saveErr) {
+                if (saveErr.code === 11000 && idempotencyKey && saveErr.keyPattern?.idempotencyKey) {
+                    const existingByKey = await applicationModel.findOne({ idempotencyKey });
+                    if (existingByKey) {
+                        return { deduplicated: true, application: existingByKey };
+                    }
+                }
+                throw saveErr;
+            }
+
+            if (sourceCert) {
+                await certificateModel.findByIdAndUpdate(sourceCert._id, { status: 'Renewal' });
+            }
+
+            return { deduplicated: false, application: newApplication };
         });
 
-        if (existingRenewal) {
-            return res.status(400).json({
-                status: "error",
-                message: `An active renewal application for '${sourceApplication.applicationNumber || sourceApplication.category}' already exists. Please complete or cancel the existing one before starting a new renewal.`
-            });
+        if (lockResult.errorStatus) {
+            return res.status(lockResult.errorStatus).json(lockResult.errorPayload);
         }
 
-        const sourceCert = await certificateModel.findOne({
-            applicationId: sourceApplication._id,
-            status: { $ne: 'Inactive' }
-        }).sort({ createdAt: -1 });
-
-        const isAdOnSource = sourceApplication.type === 'Ad-On' ||
-            sourceApplication.category?.toLowerCase().includes('ad-on') ||
-            sourceCert?.certificateType?.toLowerCase().includes('ad-on');
-
-        // Clone the application data
-        const applicationObj = sourceApplication.toObject();
-
-        // Remove identifier fields
-        delete applicationObj._id;
-        delete applicationObj.createdAt;
-        delete applicationObj.updatedAt;
-        delete applicationObj.__v;
-
-        // Generate new application number
-        const timestamp = Date.now().toString().slice(-8);
-        const prefix = sourceApplication.applicationNumber?.split('-')[0] || "REN";
-        const newApplicationNumber = `${prefix}-REN-${timestamp}`;
-
-        // Set renewal specific fields
-        const renewalApplicationData = {
-            ...applicationObj,
-            applicationNumber: newApplicationNumber,
-            category: "Renewal Application",
-            status: "Submitted",
-            type: "Renewal",
-            renewedApplicationId: sourceApplication._id,
-            renewedCertificateId: sourceCert?._id || undefined,
-            description: isAdOnSource
-                ? (applicationObj.description?.toLowerCase().includes('ad-on')
-                    ? applicationObj.description
-                    : `Ad-On Renewal for ${sourceApplication.applicationNumber}`)
-                : applicationObj.description,
-            requestedDate: new Date(),
-            processStep: 1,
-            processData: {}
-        };
-
-        const newApplication = new applicationModel(renewalApplicationData);
-        await newApplication.save();
-
-        if (sourceCert) {
-            await certificateModel.findByIdAndUpdate(sourceCert._id, { status: 'Renewal' });
+        if (lockResult.deduplicated) {
+            return res.status(200).json({
+                status: "success",
+                message: "Renewal application already submitted",
+                application: lockResult.application
+            });
         }
 
         res.status(201).json({
             status: "success",
             message: "New renewal application created successfully",
-            application: newApplication
+            application: lockResult.application
         });
     } catch (error) {
         console.error("Renewal Error:", error);

@@ -6,6 +6,12 @@ const applicationSchema = new mongoose.Schema({
     required: true,
     unique: true
   },
+  idempotencyKey: {
+    type: String,
+    trim: true,
+    sparse: true,
+    unique: true
+  },
   category: {
     type: String,
     required: true
